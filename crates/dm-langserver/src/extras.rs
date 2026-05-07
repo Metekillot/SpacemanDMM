@@ -1,7 +1,11 @@
 //! Extensions to the language server protocol.
 
+use std::string;
+
 use foldhash::HashMap;
 
+use lsp_types::Range;
+use lsp_types::TextDocumentIdentifier;
 use lsp_types::notification::*;
 use lsp_types::request::*;
 use lsp_types::SetTraceParams;
@@ -112,4 +116,21 @@ pub struct StartDebuggerParams {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StartDebuggerResult {
     pub port: u16,
+}
+
+pub enum ASTDebug {}
+impl Request for ASTDebug {
+    const METHOD: &'static str = "experimental/dreammaker/ASTDebug";
+    type Params = ASTDebugParams;
+    type Result = ASTDebugResult;
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ASTDebugParams {
+    pub path: String
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ASTDebugResult {
+    pub ast: String
 }

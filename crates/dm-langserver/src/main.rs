@@ -34,17 +34,19 @@ mod find_references;
 mod jrpc_io;
 mod symbol_search;
 
-use crate::extras::{QueryObjectTree, Reparse, SetTraceVsc, StartDebugger};
+use crate::extras::{ASTDebug, ASTDebugResult, ASTDebugParams, QueryObjectTree, Reparse, SetTraceVsc, StartDebugger};
 use dm::annotation::{Annotation, AnnotationTree};
-use dm::ast::Ident;
+use dm::ast::{Expression, Ident};
+use dm::lexer::Lexer;
 use dm::objtree::TypeRef;
-use dm::FileId;
+use dm::{FileId, Location, parser, preprocessor};
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use interval_tree::RangeInclusive;
 use jsonrpc::{Call, Output, Response};
 use lsp_types::{notification::*, request::*, *};
 use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use url::Url;
@@ -1363,6 +1365,7 @@ impl Engine {
         DocumentLinkRequest;
         StartDebugger;
         QueryObjectTree;
+        ASTDebug;
     }
 
     // ------------------------------------------------------------------------
@@ -2382,7 +2385,27 @@ impl Engine {
             .ok_or_else(|| invalid_request(format!("Unknown type path {:?}", params.path)))?;
         Ok(self.objtree_with_placeholders(ty))
     }
-}
+    fn ASTDebug(&mut self, params: P<ASTDebug>) -> R<ASTDebug> {
+        let path = Path::new(&params.path);
+        let context = &self.context;
+        let file = context.get_file(path).ok_or_else(||invalid_request("failed to find file")).unwrap();
+        let mut snippet = dm::preprocessor::Preprocessor::(&self.context, file, path).expect("Failed to create lexer.").peekable();
+        let mut doc_ast: Vec<Expression> = Vec::new();
+        loop {
+        let tok = snippet.peek();
+            match tok {
+                Some(lotok) => {
+                    let ex = parser::parse_expression(context, lotok.location, snippet.next()).unwrap();
+                    doc_ast.push(ex);
+                },
+                None => break,
+            }
+        }
+        let res = ASTDebugResult { ast: format!("{:?}", doc_ast) };
+        Ok(res)
+        }
+    }
+
 
 // ----------------------------------------------------------------------------
 // Notification handlers
