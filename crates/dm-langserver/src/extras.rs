@@ -2,6 +2,7 @@
 
 use foldhash::HashMap;
 
+use lsp_types::TextDocumentPositionParams;
 use lsp_types::notification::*;
 use lsp_types::request::*;
 use lsp_types::SetTraceParams;
@@ -112,4 +113,18 @@ pub struct StartDebuggerParams {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StartDebuggerResult {
     pub port: u16,
+}
+
+pub enum QueryAnnotationTree {}
+impl Request for QueryAnnotationTree {
+    const METHOD: &'static str = "experimental/dreammaker/queryAnnotation";
+    type Params = QueryAnnotationTreeParams;
+    type Result = QueryAnnotationTreeResult;
+}
+
+type QueryAnnotationTreeParams = TextDocumentPositionParams;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct QueryAnnotationTreeResult {
+    pub outputAnnotations: Option<String>,
 }

@@ -34,7 +34,10 @@ mod find_references;
 mod jrpc_io;
 mod symbol_search;
 
-use crate::extras::{QueryObjectTree, Reparse, SetTraceVsc, StartDebugger};
+use crate::extras::{
+    QueryAnnotationTree, QueryAnnotationTreeResult, QueryObjectTree, Reparse, SetTraceVsc,
+    StartDebugger,
+};
 use dm::annotation::{Annotation, AnnotationTree};
 use dm::ast::Ident;
 use dm::objtree::TypeRef;
@@ -1363,6 +1366,7 @@ impl Engine {
         DocumentLinkRequest;
         StartDebugger;
         QueryObjectTree;
+        QueryAnnotationTree;
     }
 
     // ------------------------------------------------------------------------
@@ -1449,6 +1453,26 @@ impl Engine {
     fn Shutdown(&mut self, (): P<Shutdown>) -> R<Shutdown> {
         self.status = InitStatus::ShuttingDown;
         Ok(())
+    }
+    fn QueryAnnotationTree(&mut self, params: P<QueryAnnotationTree>) -> R<QueryAnnotationTree> {
+        let url = params.text_document.uri;
+        let pos = params.position;
+
+        // get_annotations automatically resolves the correct file ID
+        let Ok((_, file_id, tree)) = self.get_annotations(&url) else {
+            return Err(invalid_request("couldn't retrieve annotations"));
+        };
+
+        // Apply the +1 offset since LSP is 0-based and dm::Location is 1-based
+        let mut anno_at = tree.get_location(dm::Location {
+            file: file_id,
+            line: pos.line + 1,
+            column: pos.character as u16 + 1,
+        });
+
+        Ok(QueryAnnotationTreeResult {
+            outputAnnotations: Some(format!("{:?}", anno_at.collect::<Vec<_>>())),
+        })
     }
 
     // ------------------------------------------------------------------------
