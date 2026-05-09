@@ -1261,6 +1261,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             None
         };
 
+        let body_end = self.updated_location().to_owned();
         match self.tree.register_proc(
             self.context,
             location,
@@ -1270,7 +1271,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             parameters,
             return_type,
             code,
-            Some(body_start..self.location),
+            Some(body_start..body_end),
         ) {
             Ok((idx, proc)) => {
                 proc.docs.extend(docs);

@@ -3,6 +3,9 @@
 
 use std::rc::Rc;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::ser::SerializeSeq;
+
 use crate::docs::DocCollection;
 use interval_tree::{range, IntervalTree, RangeInclusive, RangePairIter};
 
@@ -11,7 +14,7 @@ use super::Location;
 
 pub type Iter<'a> = RangePairIter<'a, Location, Annotation>;
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Annotation {
     // contextual information
     TreeBlock(Vec<Ident>),
@@ -36,6 +39,7 @@ pub enum Annotation {
     MacroUse {
         name: String,
         definition_location: Location,
+        #[serde(skip, default)]
         docs: Option<Rc<DocCollection>>,
     },
 
@@ -55,6 +59,55 @@ pub enum Annotation {
 pub struct AnnotationTree {
     tree: IntervalTree<Location, Annotation>,
     len: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RangeInclusive")]
+struct RangeInclusiveDef<Idx> {
+    pub start: Idx,
+    pub end: Idx,
+}
+
+#[derive(Serialize)]
+struct AnnotationTuple<'a> {
+    #[serde(with = "RangeInclusiveDef")]
+    range: RangeInclusive<Location>,
+    annotation: &'a Annotation,
+}
+
+#[derive(Deserialize)]
+struct AnnotationTupleOwned {
+    #[serde(with = "RangeInclusiveDef")]
+    range: RangeInclusive<Location>,
+    annotation: Annotation,
+}
+
+impl Serialize for AnnotationTree {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.len))?;
+        for (range, annotation) in self.iter() {
+            seq.serialize_element(&AnnotationTuple { range, annotation })?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for AnnotationTree {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let vec: Vec<AnnotationTupleOwned> = Vec::deserialize(deserializer)?;
+        let mut tree = AnnotationTree::default();
+        for tuple in vec {
+            tree.tree.insert(tuple.range, tuple.annotation);
+            tree.len += 1;
+        }
+        Ok(tree)
+    }
 }
 
 impl Default for AnnotationTree {

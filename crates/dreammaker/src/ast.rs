@@ -10,6 +10,7 @@ use beef::lean::Cow;
 use get_size::GetSize;
 use get_size_derive::GetSize;
 use phf::phf_map;
+use serde::{Deserialize, Serialize};
 
 use crate::error::Location;
 use crate::intern::intern_static;
@@ -85,7 +86,7 @@ impl UnaryOp {
 /// The DM path operators.
 ///
 /// Which path operator is used typically only matters at the start of a path.
-#[derive(Copy, Clone, Hash, PartialEq, Eq, Debug, GetSize)]
+#[derive(Copy, Clone, Hash, PartialEq, Eq, Debug, GetSize, Serialize, Deserialize)]
 pub enum PathOp {
     /// `/` for absolute pathing.
     Slash,
@@ -472,6 +473,24 @@ impl fmt::Display for SettingMode {
         f.write_str(self.name())
     }
 }
+impl Serialize for VarTypeFlags {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for VarTypeFlags {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        let mut flags = VarTypeFlags::empty();
+        for part in s.split('/') {
+            if let Some(f) = VarTypeFlags::from_name(part) {
+                flags |= f;
+            }
+        }
+        Ok(flags)
+    }}
+
 
 // ----------------------------------------------------------------------------
 // Bitflags
@@ -726,6 +745,45 @@ impl fmt::Display for VarTypeFlags {
 pub struct Ident {
     inner: Cow<'static, str>,
 }
+
+impl Serialize for Ident {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Ident {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Ident::from_nonstatic(&s))
+    }
+}
+
+impl Serialize for InputType {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for InputType {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use std::str::FromStr;
+        let s = String::deserialize(deserializer)?;
+        if s == "()" {
+            return Ok(InputType::empty());
+        }
+        let mut flags = InputType::empty();
+        for part in s.split('|') {
+            if let Ok(f) = InputType::from_str(part) {
+                flags |= f;
+            } else {
+                return Err(serde::de::Error::custom(format!("invalid InputType flag: {}", part)));
+            }
+        }
+        Ok(flags)
+    }
+}
+
 
 impl Ident {
     pub fn from_nonstatic(str: &str) -> Self {
@@ -1382,7 +1440,7 @@ impl fmt::Display for Parameter {
 }
 
 /// A type which may be ascribed to a `var`.
-#[derive(Debug, Clone, PartialEq, Default, GetSize)]
+#[derive(Debug, Clone, PartialEq, Default, GetSize, Serialize, Deserialize)]
 pub struct VarType {
     pub flags: VarTypeFlags,
     pub type_path: TreePath,
