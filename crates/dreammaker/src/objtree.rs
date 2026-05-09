@@ -106,6 +106,11 @@ pub struct ProcValue {
     #[get_size(size_fn = heap_size_of_location_range)]
     pub body_range: Option<Range<Location>>,
 }
+impl ProcValue {
+    pub fn update_body_range(&mut self, new_range: Range<Location>) {
+        self.body_range = Some(new_range);
+    }
+}
 
 #[derive(Debug, Default, GetSize)]
 pub struct TypeProc {
@@ -704,7 +709,7 @@ impl ObjectTree {
     // ------------------------------------------------------------------------
     // Access
 
-    pub fn node_indices(&self) -> impl Iterator<Item = NodeIndex> {
+    pub fn node_indices(&self) -> impl Iterator<Item = NodeIndex> + use<> {
         (0..self.graph.len()).map(NodeIndex::new)
     }
 
@@ -740,11 +745,7 @@ impl ObjectTree {
         I::Item: AsRef<str>,
     {
         let (exact, ty) = self.type_by_path_approx(path);
-        if exact {
-            Some(ty)
-        } else {
-            None
-        }
+        if exact { Some(ty) } else { None }
     }
 
     pub fn type_by_path_approx<I>(&self, path: I) -> (bool, TypeRef<'_>)
@@ -950,7 +951,7 @@ impl ObjectTreeBuilder {
                             Ok(Constant::String(s)) => {
                                 parent_type = s;
                             },
-                            Ok(Constant::Prefab(ref pop)) if pop.vars.is_empty() => {
+                            Ok(Constant::Prefab(pop)) if pop.vars.is_empty() => {
                                 parent_type_buf = String::new();
                                 for piece in pop.path.iter() {
                                     parent_type_buf.push('/');
@@ -1194,6 +1195,18 @@ impl ObjectTreeBuilder {
                 },
             }
         })))
+    }
+    pub fn update_proc_body_range(
+        &mut self,
+        node: NodeIndex,
+        name: &Ident,
+        new_range: Range<Location>,
+        idx: usize,
+    ) {
+        let node = &mut self.inner.graph[node.index()];
+        node.procs
+            .entry(name.clone())
+            .and_modify(|e| e.value[idx].body_range = Some(new_range));
     }
 
     // It's fine.

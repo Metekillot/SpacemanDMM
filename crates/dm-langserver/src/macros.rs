@@ -20,3 +20,7 @@ macro_rules! match_annotation {
         }
     }
 }
+pub enum OneOrTwoLoc {
+    OneLoc(dm::Location),
+    TwoLoc(dm::Location, dm::Location),
+}

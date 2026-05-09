@@ -38,23 +38,27 @@ use crate::extras::{
     QueryAnnotationTree, QueryAnnotationTreeResult, QueryObjectTree, Reparse, SetTraceVsc,
     StartDebugger,
 };
+use crate::macros::OneOrTwoLoc::{self, OneLoc};
 use dm::annotation::{Annotation, AnnotationTree};
 use dm::ast::Ident;
 use dm::objtree::TypeRef;
-use dm::FileId;
+use dm::{FileId, Location};
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use jsonrpc::{Call, Output, Response};
 use lsp_types::{notification::*, request::*, *};
-use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
+use std::ops::IndexMut;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use url::Url;
 
 fn main() {
+    #![allow(unsafe_code)]
+    unsafe {
     std::env::set_var("RUST_BACKTRACE", "1");
-
+    }
     eprintln!(
         "dm-langserver {}  Copyright (C) 2017-2025  Tad Hardesty",
         env!("CARGO_PKG_VERSION")
@@ -371,12 +375,13 @@ impl Engine {
 
     fn convert_location(
         &self,
-        loc: dm::Location,
+        loc: macros::OneOrTwoLoc,
         docs: &dm::docs::DocCollection,
         if_builtin: &[&str],
     ) -> Result<lsp_types::Location, jsonrpc::Error> {
-        Ok(lsp_types::Location {
-            uri: if loc.is_builtins() {
+        Ok(match loc {
+            OneOrTwoLoc::OneLoc(one_loc) => lsp_types::Location {
+                uri: {
                 let temp;
                 Url::parse(&format!(
                     "dm://docs/reference.dm#{}",
@@ -388,10 +393,16 @@ impl Engine {
                     }
                 ))
                 .map_err(invalid_request)?
-            } else {
-                self.file_url(loc.file)?
             },
-            range: location_to_range(loc),
+                range: location_to_range(one_loc),
+            },
+            OneOrTwoLoc::TwoLoc(start, end) => lsp_types::Location {
+                uri: self.file_url(start.file)?,
+                range: lsp_types::Range::new(
+                    location_to_position(start),
+                    location_to_position(end),
+                ),
+            },
         })
     }
 
@@ -422,7 +433,7 @@ impl Engine {
             name: ty.path.to_owned(),
             kind: lsp_types::SymbolKind::CLASS,
             location: self
-                .convert_location(ty.location, &ty.docs, &[&ty.path])
+                .convert_location(OneLoc(ty.location), &ty.docs, &[&ty.path])
                 .ok(),
             vars: Vec::new(),
             procs: Vec::new(),
@@ -452,7 +463,7 @@ impl Engine {
                 },
                 location: self
                     .convert_location(
-                        var.value.location,
+                        OneLoc(var.value.location),
                         &var.value.docs,
                         &[&ty.path, "/var/", name],
                     )
@@ -465,6 +476,13 @@ impl Engine {
         // procs
         for (name, proc) in ty.procs.iter() {
             let mut is_verb = proc.declaration.as_ref().map(|d| d.kind.is_verb());
+            let loc = || match proc.main_value().location.is_builtins() {
+                true => OneOrTwoLoc::OneLoc(proc.main_value().location),
+                false => {
+                    let r = proc.main_value().body_range.clone().unwrap();
+                    OneOrTwoLoc::TwoLoc(r.start, r.end)
+                },
+            };
             for value in proc.value.iter() {
                 entry.procs.push(extras::ObjectTreeProc {
                     name: name.to_string(),
@@ -476,7 +494,7 @@ impl Engine {
                         lsp_types::SymbolKind::METHOD
                     },
                     location: self
-                        .convert_location(value.location, &value.docs, &[&ty.path, "/proc/", name])
+                        .convert_location(loc(), &value.docs, &[&ty.path, "/proc/", name])
                         .ok(),
                     is_verb,
                 });
@@ -841,7 +859,7 @@ impl Engine {
     {
         let mut found = None;
         let mut proc_name = None;
-        if_annotation! { Annotation::ProcBody(ref proc_path, ref idx) in iter; {
+        if_annotation! { Annotation::ProcBody(proc_path, idx) in iter; {
             // chop off proc name and 'proc/' or 'verb/' if it's there
             // TODO: factor this logic somewhere
             let mut proc_path = &proc_path[..];
@@ -1494,7 +1512,7 @@ impl Engine {
                         name: name.to_string(),
                         kind: SymbolKind::CONSTANT,
                         location: self.convert_location(
-                            range.start,
+                            OneLoc(range.start),
                             define.docs(),
                             &["/DM/preprocessor/", name],
                         )?,
@@ -1511,7 +1529,7 @@ impl Engine {
                 results.push(SymbolInformation {
                     name: ty.name().to_owned(),
                     kind: SymbolKind::CLASS,
-                    location: self.convert_location(ty.location, &ty.docs, &[&ty.path])?,
+                    location: self.convert_location(OneLoc(ty.location), &ty.docs, &[&ty.path])?,
                     container_name: Some(ty.parent_path_str().to_owned()),
                     tags: None,
                     deprecated: None,
@@ -1528,7 +1546,7 @@ impl Engine {
                             name: var_name.to_string(),
                             kind: SymbolKind::FIELD,
                             location: self.convert_location(
-                                decl.location,
+                                OneLoc(decl.location),
                                 &tv.value.docs,
                                 &[&ty.path, "/var/", var_name],
                             )?,
@@ -1553,7 +1571,7 @@ impl Engine {
                                 SymbolKind::METHOD
                             },
                             location: self.convert_location(
-                                decl.location,
+                                OneLoc(decl.location),
                                 &pv.main_value().docs,
                                 &[&ty.path, "/proc/", proc_name],
                             )?,
@@ -1759,7 +1777,7 @@ impl Engine {
                 let full_path: Vec<&str> = completion::combine_tree_path(&iter, *absolute, parts).collect();
 
                 if let Some(ty) = self.objtree.type_by_path(full_path.iter().cloned()) {
-                    results.push(self.convert_location(ty.location, &ty.docs, &[&ty.path])?);
+                    results.push(self.convert_location(OneLoc(ty.location),&ty.docs,&[&ty.path])?);
                 } else if let Some((&proc_name, prefix)) = full_path.split_last() {
                     // If it's not a type, try to find the proc equivalent. Start
                     // at the parent type so that this is a decent shortcut for
@@ -1771,7 +1789,7 @@ impl Engine {
                     }
                     while let Some(ty) = next {
                         if let Some(proc) = ty.procs.get(proc_name) {
-                            results.push(self.convert_location(proc.main_value().location, &proc.main_value().docs, &[&ty.path, "/proc/", proc_name])?);
+                            results.push(self.convert_location(OneLoc(proc.main_value().location),&proc.main_value().docs,&[&ty.path, "/proc/", proc_name])?);
                             break;
                         }
                         next = ty.parent_type();
@@ -1782,11 +1800,11 @@ impl Engine {
                 match self.follow_type_path(&iter, parts) {
                     // '/datum/proc/foo'
                     Some(completion::TypePathResult { ty, decl: _, proc: Some((proc_name, proc)) }) => {
-                        results.push(self.convert_location(proc.location, &proc.docs, &[&ty.path, "/proc/", proc_name])?);
+                        results.push(self.convert_location(OneLoc(proc.location),&proc.docs,&[&ty.path, "/proc/", proc_name])?);
                     },
                     // 'datum/bar'
                     Some(completion::TypePathResult { ty, decl: None, proc: None }) => {
-                        results.push(self.convert_location(ty.location, &ty.docs, &[&ty.path])?);
+                        results.push(self.convert_location(OneLoc(ty.location),&ty.docs,&[&ty.path])?);
                     },
                     _ => {}
                 }
@@ -1796,7 +1814,7 @@ impl Engine {
                 let mut next = ty.or_else(|| Some(self.objtree.root()));
                 while let Some(ty) = next {
                     if let Some(proc) = ty.procs.get(proc_name) {
-                        results.push(self.convert_location(proc.main_value().location, &proc.main_value().docs, &[&ty.path, "/proc/", proc_name])?);
+                        results.push(self.convert_location(OneLoc(proc.main_value().location),&proc.main_value().docs,&[&ty.path, "/proc/", proc_name])?);
                         break;
                     }
                     next = ty.parent_type();
@@ -1806,13 +1824,13 @@ impl Engine {
                 let (ty, proc_name) = self.find_type_context(&iter);
                 match self.find_unscoped_var(&iter, ty, proc_name, var_name) {
                     UnscopedVar::Parameter { ty, proc, param } => {
-                        results.push(self.convert_location(param.location, &Default::default(), &[&ty.path, "/proc/", proc])?);
+                        results.push(self.convert_location(OneLoc(param.location),&Default::default(),&[&ty.path, "/proc/", proc])?);
                     },
                     UnscopedVar::Variable { ty, var } => {
-                        results.push(self.convert_location(var.value.location, &var.value.docs, &[&ty.path, "/var/", var_name])?);
+                        results.push(self.convert_location(OneLoc(var.value.location),&var.value.docs,&[&ty.path, "/var/", var_name])?);
                     },
                     UnscopedVar::Local { loc, .. } => {
-                        results.push(self.convert_location(dm::Location { file: real_file_id, ..loc }, &Default::default(), &[])?);
+                        results.push(self.convert_location(OneLoc(dm::Location { file: real_file_id, ..loc }),&Default::default(),&[])?);
                     },
                     UnscopedVar::None => {}
                 }
@@ -1821,7 +1839,7 @@ impl Engine {
                 let mut next = self.find_scoped_type(&iter, priors);
                 while let Some(ty) = next {
                     if let Some(proc) = ty.procs.get(proc_name) {
-                        results.push(self.convert_location(proc.main_value().location, &proc.main_value().docs, &[&ty.path, "/proc/", proc_name])?);
+                        results.push(self.convert_location(OneLoc(proc.main_value().location),&proc.main_value().docs,&[&ty.path, "/proc/", proc_name])?);
                         break;
                     }
                     next = ty.parent_type_without_root();
@@ -1831,7 +1849,7 @@ impl Engine {
                 let mut next = self.find_scoped_type(&iter, priors);
                 while let Some(ty) = next {
                     if let Some(var) = ty.vars.get(var_name) {
-                        results.push(self.convert_location(var.value.location, &var.value.docs, &[&ty.path, "/var/", var_name])?);
+                        results.push(self.convert_location(OneLoc(var.value.location),&var.value.docs,&[&ty.path, "/var/", var_name])?);
                         break;
                     }
                     next = ty.parent_type_without_root();
@@ -1848,7 +1866,7 @@ impl Engine {
                         let mut next = ty.parent_type();
                         while let Some(ty) = next {
                             if let Some(proc) = ty.procs.get(proc_name) {
-                                results.push(self.convert_location(proc.main_value().location, &proc.main_value().docs, &[&ty.path, "/proc/", proc_name])?);
+                                results.push(self.convert_location(OneLoc(proc.main_value().location),&proc.main_value().docs,&[&ty.path, "/proc/", proc_name])?);
                                 break;
                             }
                             next = ty.parent_type();
@@ -1856,13 +1874,13 @@ impl Engine {
                     } else if let Some(proc) = ty.procs.get(proc_name) {
                         // override, go to the previous version of the proc
                         if let Some(parent) = proc.value.get(idx - 1) {
-                            results.push(self.convert_location(parent.location, &parent.docs, &[&ty.path, "/proc/", proc_name])?);
+                            results.push(self.convert_location(OneLoc(parent.location),&parent.docs,&[&ty.path, "/proc/", proc_name])?);
                         }
                     }
                 }
             },
             Annotation::MacroUse { name, definition_location, .. } => {
-                results.push(self.convert_location(*definition_location, &Default::default(), &["/DM/preprocessor/", name])?);
+                results.push(self.convert_location(OneLoc(*definition_location),&Default::default(),&["/DM/preprocessor/", name])?);
             },
         }
 
@@ -1921,7 +1939,7 @@ impl Engine {
         if type_path.is_empty() {
             Ok(None)
         } else if let Some(ty) = self.objtree.type_by_path(type_path) {
-            let ty_loc = self.convert_location(ty.location, &ty.docs, &[&ty.path])?;
+            let ty_loc = self.convert_location(OneLoc(ty.location), &ty.docs, &[&ty.path])?;
             Ok(Some(GotoDefinitionResponse::Scalar(ty_loc)))
         } else {
             Ok(None)
@@ -1944,7 +1962,7 @@ impl Engine {
         } else {
             let mut output = Vec::new();
             for each in result {
-                output.push(self.convert_location(*each, &Default::default(), &[])?);
+                output.push(self.convert_location(OneLoc(*each), &Default::default(), &[])?);
             }
             Ok(Some(output))
         }
@@ -1966,7 +1984,7 @@ impl Engine {
         } else {
             let mut output = Vec::new();
             for each in result {
-                output.push(self.convert_location(*each, &Default::default(), &[])?);
+                output.push(self.convert_location(OneLoc(*each), &Default::default(), &[])?);
             }
             Ok(Some(GotoDefinitionResponse::Array(output)))
         }
@@ -2065,7 +2083,7 @@ impl Engine {
         let iter = annotations.get_location(location);
         let mut result = None;
 
-        if_annotation! { Annotation::ProcArguments(priors, proc_name, mut idx) in iter; {
+        if_annotation! { &Annotation::ProcArguments(ref priors, ref proc_name, mut idx) in iter; {
             // take the specific argument we're working on
             if_annotation! { Annotation::ProcArgument(i) in iter; {
                 idx = *i;
@@ -2177,7 +2195,7 @@ impl Engine {
                 let range = span_to_range(start..end);
                 let selection_range = location_to_range(start);
                 match annotation {
-                    Annotation::TreeBlock(ref path) => {
+                    Annotation::TreeBlock(path) => {
                         if path.is_empty() {
                             continue;
                         }
@@ -2193,7 +2211,7 @@ impl Engine {
                             children: Some(find_document_symbols(iter, end, path.len())),
                         });
                     },
-                    Annotation::Variable(ref path) => {
+                    Annotation::Variable(path) => {
                         let (name, detail) = name_and_detail(path, skip_front);
                         result.push(DocumentSymbol {
                             name,
@@ -2206,7 +2224,7 @@ impl Engine {
                             children: None,
                         });
                     },
-                    Annotation::ProcBody(ref path, _) => {
+                    Annotation::ProcBody(path, _) => {
                         if path.is_empty() {
                             continue;
                         }
@@ -2229,7 +2247,7 @@ impl Engine {
                             children: Some(find_document_symbols(iter, end, 0)),
                         });
                     },
-                    Annotation::LocalVarScope(_, ref name) => {
+                    Annotation::LocalVarScope(_, name) => {
                         result.push(DocumentSymbol {
                             name: name.to_string(),
                             detail: None,
@@ -2241,7 +2259,7 @@ impl Engine {
                             children: None,
                         });
                     },
-                    Annotation::MacroDefinition(ref name) => result.push(DocumentSymbol {
+                    Annotation::MacroDefinition(name) => result.push(DocumentSymbol {
                         name: name.to_string(),
                         detail: None,
                         kind: SymbolKind::CONSTANT,
