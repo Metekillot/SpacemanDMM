@@ -86,6 +86,7 @@ impl Request for QueryObjectTree {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QueryObjectTreeParams {
     pub path: String,
+    pub recursive: Option<bool>,
 }
 pub type QueryObjectTreeResult = ObjectTreeType;
 

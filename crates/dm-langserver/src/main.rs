@@ -419,7 +419,7 @@ impl Engine {
 
     fn objtree_stub(&self, ty: TypeRef) -> extras::ObjectTreeType {
         extras::ObjectTreeType {
-            name: ty.name().to_owned(),
+            name: ty.path.to_owned(),
             kind: lsp_types::SymbolKind::CLASS,
             location: self
                 .convert_location(ty.location, &ty.docs, &[&ty.path])
@@ -2404,7 +2404,11 @@ impl Engine {
             .objtree
             .find(&params.path)
             .ok_or_else(|| invalid_request(format!("Unknown type path {:?}", params.path)))?;
+        if let Some(recurse) = params.recursive {
+            Ok(self.objtree_recurse(ty))
+        } else {
         Ok(self.objtree_with_placeholders(ty))
+        }
     }
 }
 
