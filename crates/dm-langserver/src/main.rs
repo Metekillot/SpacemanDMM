@@ -36,15 +36,16 @@ mod symbol_search;
 
 use crate::extras::{QueryObjectTree, Reparse, SetTraceVsc, StartDebugger};
 use crate::macros::OneOrTwoLoc::{self, OneLoc};
-use dm::FileId;
 use dm::annotation::{Annotation, AnnotationTree};
 use dm::ast::Ident;
 use dm::objtree::TypeRef;
+use dm::{FileId, Location};
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use jsonrpc::{Call, Output, Response};
 use lsp_types::{notification::*, request::*, *};
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
+use std::ops::IndexMut;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -584,15 +585,56 @@ impl Engine {
         }
 
         // Parse the environment.
-        let fatal_errored;
+        let fatal_errored: bool;
         {
             let mut parser = dm::parser::Parser::new(
                 &self.context,
                 dm::indents::IndentProcessor::new(&self.context, &mut pp),
             );
             parser.enable_procs();
-            let (fatal_errored_2, objtree) = parser.parse_object_tree_2();
-            fatal_errored = fatal_errored_2;
+            let (fatal_errored_2, mut objtree) = parser.parse_object_tree_2();
+
+            let indexes: Vec<_> = objtree.iter_types().map(|t| t.index()).collect();
+
+            for n in indexes {
+                let ty = objtree.index_mut(n);
+
+                for (_, t_proc) in ty.procs.iter_mut() {
+                    for val_proc in &mut t_proc.value {
+                        if val_proc.location.is_builtins() {
+                            continue;
+                        }
+                        let val = val_proc;
+                        let loc = val.location;
+                        let body_range = &val.body_range.clone().unwrap();
+                        let range_to_check: std::ops::Range<dm::Location> = std::ops::Range {
+                            start: body_range.start,
+                            end: Location {
+                                file: loc.file,
+                                line: body_range.end.line + 1,
+                                column: 1,
+                            },
+                        };
+                        let (_,_,anno_tree) = self.get_annotations(&self.file_url(loc.file).unwrap()).unwrap();
+                        let mut anno_in_range = anno_tree.get_range(range_to_check);
+                        let mut latest_location: dm::Location = Location::default();
+                        while let Some(check) = anno_in_range.next() {
+                            let (rincl, anno) = check;
+                            match anno {
+                                Annotation::ProcBody(_, _) => continue,
+                                _ => {
+                                    latest_location = rincl.start;
+                                    continue;
+                                },
+                            }
+                        }
+                        val.update_body_range(std::ops::Range {
+                            start: body_range.start,
+                            end: latest_location,
+                        });
+                    }
+                }
+            }
             self.objtree = Arc::new(objtree);
         }
         let elapsed = start.elapsed();
