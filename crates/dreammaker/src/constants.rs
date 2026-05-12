@@ -986,11 +986,11 @@ impl<'a> ConstantFolder<'a> {
 
         // If the path is all slashes, it's absolute, and doesn't need to be
         // further resolved.
-        if prefab.path.iter().all(|&(op, _)| op == PathOp::Slash) {
+        if prefab.path.iter().all(|segment| segment.op == PathOp::Slash) {
             let path: TreePath = prefab
                 .path
                 .iter()
-                .map(|(_, name)| name.to_owned())
+                .map(|segment| segment.ident.to_owned())
                 .collect();
             return Ok(Pop { path, vars });
         }

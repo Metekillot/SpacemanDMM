@@ -202,7 +202,7 @@ impl<'o> TypeExprCompiler<'o> {
             Term::Expr(expr) => self.visit_expression(location, expr),
 
             Term::Prefab(fab) => {
-                let bits: Vec<_> = fab.path.iter().map(|(_, name)| name.to_owned()).collect();
+                let bits: Vec<_> = fab.path.iter().map(|segment| segment.ident.to_owned()).collect();
                 let ty = crate::static_type(self.objtree, location, &bits)?;
                 Ok(TypeExpr::from(ty))
             },

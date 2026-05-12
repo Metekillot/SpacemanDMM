@@ -15,7 +15,7 @@ use crate::heap_size_of_index_map;
 
 use super::ast::{
     Block, Expression, Ident, Parameter, PathOp, ProcDeclBuilder, ProcDeclKind, ProcFlags,
-    ProcReturnType, VarSuffix, VarType, VarTypeBuilder,
+    ProcReturnType, TypePathSegment, VarSuffix, VarType, VarTypeBuilder,
 };
 use super::constants::Constant;
 use super::docs::DocCollection;
@@ -388,18 +388,18 @@ impl<'a> TypeRef<'a> {
     }
 
     /// Find another type relative to this type.
-    pub fn navigate_path<S: AsRef<str>>(
+    pub fn navigate_path(
         self,
-        pieces: &[(PathOp, S)],
+        pieces: &[TypePathSegment],
     ) -> Option<NavigatePathResult<'a>> {
         let mut next = Some(self);
-        if let Some(&(PathOp::Slash, _)) = pieces.first() {
+        if let Some(TypePathSegment { op: PathOp::Slash, .. }) = pieces.first() {
             next = Some(self.tree.root());
         }
 
         let mut iter = pieces.iter();
-        while let Some(&(op, ref s)) = iter.next() {
-            let name = s.as_ref();
+        while let Some(TypePathSegment { op, ident }) = iter.next() {
+            let name = ident.as_str();
             if let Some(current) = next {
                 // Check if it's `proc` or `verb` in the path.
                 // Note that this doesn't catch this confusing corner case:
@@ -408,9 +408,9 @@ impl<'a> TypeRef<'a> {
                 //        return .foo
                 // It also doesn't yet handle the difference between `:proc`,
                 // `.proc`, and `/proc`, treating everything as `.proc`.
-                if let Some(kind) = ProcDeclKind::from_name(s.as_ref()) {
-                    if let Some((_, name)) = iter.next() {
-                        if let Some(proc_ref) = current.get_proc(name.as_ref()) {
+                if let Some(kind) = ProcDeclKind::from_name(name) {
+                    if let Some(TypePathSegment { ident: name, .. }) = iter.next() {
+                        if let Some(proc_ref) = current.get_proc(name.as_str()) {
                             return Some(NavigatePathResult::ProcPath(proc_ref, kind));
                         } else {
                             // The proc doesn't exist, so lookup fails.
@@ -421,7 +421,7 @@ impl<'a> TypeRef<'a> {
                 }
 
                 // Otherwise keep navigating as normal.
-                next = current.navigate(op, name.as_ref());
+                next = current.navigate(*op, name);
             } else {
                 return None;
             }

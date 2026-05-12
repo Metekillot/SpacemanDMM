@@ -5,7 +5,7 @@ use foldhash::{HashSet, HashSetExt};
 use lsp_types::*;
 
 use dm::annotation::Annotation;
-use dm::ast::{Ident, PathOp};
+use dm::ast::{Ident, PathOp, TypePathSegment};
 use dm::objtree::{ProcValue, TypeProc, TypeRef, TypeVar};
 
 use crate::symbol_search::contains;
@@ -140,7 +140,7 @@ where
     I: Iterator<Item = (Span, &'a Annotation)> + Clone,
 {
     // cut off the part of the path we haven't selected
-    if_annotation! { Annotation::InSequence(idx) in iter; {
+    if_annotation! { Annotation::InSequence { index: idx } in iter; {
         parts = &parts[..::std::cmp::min(idx+1, parts.len())];
     }}
     // if we're on the right side of a 'var/', start the lookup there
@@ -159,7 +159,7 @@ where
 
     let mut prefix_parts = &[][..];
     if !absolute {
-        if_annotation! { Annotation::TreeBlock(parts) in iter; {
+        if_annotation! { Annotation::TreeBlock { idents: parts } in iter; {
             prefix_parts = parts;
             if let Some(i) = prefix_parts.iter().position(|x| x == "var") {
                 // if we're inside a 'var' block, start the lookup there
@@ -175,18 +175,18 @@ impl Engine {
     pub fn follow_type_path<'b, I>(
         &'b self,
         iter: &I,
-        mut parts: &'b [(PathOp, Ident)],
+        mut parts: &'b [TypePathSegment],
     ) -> Option<TypePathResult<'b>>
     where
         I: Iterator<Item = (Span, &'b Annotation)> + Clone,
     {
         // cut off the part of the path we haven't selected
-        if_annotation! { Annotation::InSequence(idx) in iter; {
+        if_annotation! { Annotation::InSequence { index: idx } in iter; {
             parts = &parts[..::std::cmp::min(idx+1, parts.len())];
         }}
         // if we're on the right side of a 'list/', start the lookup there
         match parts.split_first() {
-            Some(((PathOp::Slash, kwd), rest)) if kwd == "list" && !rest.is_empty() => parts = rest,
+            Some((TypePathSegment { op: PathOp::Slash, ident: kwd }, rest)) if kwd == "list" && !rest.is_empty() => parts = rest,
             _ => {},
         }
 
@@ -198,7 +198,8 @@ impl Engine {
                 proc: None,
             });
         }
-        let mut ty = match parts[0].0 {
+
+        let mut ty = match parts[0].op {
             PathOp::Colon => return None, // never finds anything, apparently?
             PathOp::Slash => self.objtree.root(),
             PathOp::Dot => match self.find_type_context(iter) {
@@ -210,7 +211,7 @@ impl Engine {
         // follow the path ops until we hit 'proc' or 'verb'
         let mut iter = parts.iter();
         let mut decl = None;
-        for &(op, ref name) in iter.by_ref() {
+        for TypePathSegment { op, ident: name } in iter.by_ref() {
             if name == "proc" {
                 decl = Some("proc");
                 break;
@@ -218,7 +219,7 @@ impl Engine {
                 decl = Some("verb");
                 break;
             }
-            if let Some(next) = ty.navigate(op, name) {
+            if let Some(next) = ty.navigate(*op, name) {
                 ty = next;
             } else {
                 break;
@@ -226,7 +227,7 @@ impl Engine {
         }
         let mut proc = None;
         if decl.is_some() {
-            if let Some((_, proc_name)) = iter.next() {
+            if let Some(TypePathSegment { ident: proc_name, .. }) = iter.next() {
                 // '/datum/proc/proc_name'
                 if let Some(proc_ref) = ty.get_proc(proc_name) {
                     proc = Some((proc_name.as_str(), proc_ref.get()));
@@ -237,6 +238,7 @@ impl Engine {
         // '/datum'
         Some(TypePathResult { ty, decl, proc })
     }
+
 
     pub fn tree_completions(
         &self,
@@ -320,7 +322,7 @@ impl Engine {
         &'b self,
         results: &mut Vec<CompletionItem>,
         iter: &I,
-        parts: &'b [(PathOp, Ident)],
+        parts: &'b [TypePathSegment],
         _last_op: PathOp,
         query: &str,
     ) where
@@ -416,7 +418,7 @@ impl Engine {
 
         // local variables
         for (_, annotation) in iter.clone() {
-            if let Annotation::LocalVarScope(_var_type, name) = annotation {
+            if let Annotation::LocalVarScope { var: _var_type, ident: name } = annotation {
                 if contains(name, query) {
                     results.push(CompletionItem {
                         label: name.as_str().to_owned(),

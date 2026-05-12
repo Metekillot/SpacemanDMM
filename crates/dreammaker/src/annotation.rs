@@ -3,8 +3,7 @@
 
 use std::rc::Rc;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde::ser::SerializeSeq;
+use serde::{Deserialize, Serialize};
 
 use crate::docs::DocCollection;
 use interval_tree::{range, IntervalTree, RangeInclusive, RangePairIter};
@@ -12,30 +11,65 @@ use interval_tree::{range, IntervalTree, RangeInclusive, RangePairIter};
 use super::ast::*;
 use super::Location;
 
+use lsp_types;
+
 pub type Iter<'a> = RangePairIter<'a, Location, Annotation>;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type")]
 pub enum Annotation {
     // contextual information
-    TreeBlock(Vec<Ident>),
-    TreePath(bool, Vec<Ident>),
-    TypePath(TypePath),
-    Variable(Vec<Ident>),
-    ProcHeader(Vec<Ident>, usize),
-    ProcBody(Vec<Ident>, usize),
-    LocalVarScope(VarType, Ident),
+    TreeBlock {
+        idents: Vec<Ident>,
+    },
+    TreePath {
+        is_absolute: bool,
+        idents: Vec<Ident>,
+    },
+    TypePath {
+        path: TypePath,
+    },
+    Variable {
+        idents: Vec<Ident>,
+    },
+    ProcHeader {
+        idents: Vec<Ident>,
+        arity: usize,
+    },
+    ProcBody {
+        idents: Vec<Ident>,
+        arity: usize,
+    },
+    LocalVarScope {
+        var: VarType,
+        ident: Ident,
+    },
 
     // local information about a specific token
-    UnscopedCall(Ident),
-    UnscopedVar(Ident),
-    ScopedCall(Vec<Ident>, Ident),
-    ScopedVar(Vec<Ident>, Ident),
+    UnscopedCall {
+        ident: Ident,
+    },
+    UnscopedVar {
+        ident: Ident,
+    },
+    ScopedCall {
+        scope: Vec<Ident>,
+        ident: Ident,
+    },
+    ScopedVar {
+        scope: Vec<Ident>,
+        ident: Ident,
+    },
     ParentCall,        // ..
     ReturnVal,         // .
-    InSequence(usize), // where in TreePath or TypePath is this ident
+    InSequence {
+        index: usize,
+    }, // where in TreePath or TypePath is this ident
 
     // a macro is called here, which is defined at this location
-    MacroDefinition(Ident),
+    MacroDefinition {
+        ident: Ident,
+    },
     MacroUse {
         name: String,
         definition_location: Location,
@@ -43,16 +77,34 @@ pub enum Annotation {
         docs: Option<Rc<DocCollection>>,
     },
 
-    Include(std::path::PathBuf),
-    Resource(std::path::PathBuf),
+    Include {
+        path: std::path::PathBuf,
+    },
+    Resource {
+        path: std::path::PathBuf,
+    },
 
     // error annotations, mostly for autocompletion
-    ScopedMissingIdent(Vec<Ident>), // when a . is followed by a non-ident
-    IncompleteTypePath(TypePath, PathOp),
-    IncompleteTreePath(bool, Vec<Ident>),
+    ScopedMissingIdent {
+        idents: Vec<Ident>,
+    }, // when a . is followed by a non-ident
+    IncompleteTypePath {
+        path: TypePath,
+        op: PathOp,
+    },
+    IncompleteTreePath {
+        is_absolute: bool,
+        idents: Vec<Ident>,
+    },
 
-    ProcArguments(Vec<Ident>, Ident, usize), // Vec empty for unscoped call
-    ProcArgument(usize),                     // where in the prog arguments we are
+    ProcArguments {
+        scope: Vec<Ident>,
+        ident: Ident,
+        arity: usize,
+    }, // Vec empty for unscoped call
+    ProcArgument {
+        index: usize,
+    }, // where in the prog arguments we are
 }
 
 #[derive(Debug)]
@@ -61,53 +113,11 @@ pub struct AnnotationTree {
     len: usize,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(remote = "RangeInclusive")]
-struct RangeInclusiveDef<Idx> {
+pub struct RangeInclusiveDef<Idx> {
     pub start: Idx,
     pub end: Idx,
-}
-
-#[derive(Serialize)]
-struct AnnotationTuple<'a> {
-    #[serde(with = "RangeInclusiveDef")]
-    range: RangeInclusive<Location>,
-    annotation: &'a Annotation,
-}
-
-#[derive(Deserialize)]
-struct AnnotationTupleOwned {
-    #[serde(with = "RangeInclusiveDef")]
-    range: RangeInclusive<Location>,
-    annotation: Annotation,
-}
-
-impl Serialize for AnnotationTree {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut seq = serializer.serialize_seq(Some(self.len))?;
-        for (range, annotation) in self.iter() {
-            seq.serialize_element(&AnnotationTuple { range, annotation })?;
-        }
-        seq.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for AnnotationTree {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let vec: Vec<AnnotationTupleOwned> = Vec::deserialize(deserializer)?;
-        let mut tree = AnnotationTree::default();
-        for tuple in vec {
-            tree.tree.insert(tuple.range, tuple.annotation);
-            tree.len += 1;
-        }
-        Ok(tree)
-    }
 }
 
 impl Default for AnnotationTree {

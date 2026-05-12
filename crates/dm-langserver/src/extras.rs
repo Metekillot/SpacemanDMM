@@ -1,5 +1,6 @@
 //! Extensions to the language server protocol.
 
+use dm::annotation::Annotation;
 use foldhash::HashMap;
 
 use lsp_types::TextDocumentPositionParams;
@@ -127,5 +128,25 @@ type QueryAnnotationTreeParams = TextDocumentPositionParams;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QueryAnnotationTreeResult {
-    pub outputAnnotations: Option<String>,
+    pub outputAnnotations: Option<Vec<AnnotationTuple<lsp_types::Location>>>,
+}
+
+pub enum QueryAnnotationRange {}
+impl Request for QueryAnnotationRange {
+    const METHOD: &'static str = "experimental/dreammaker/queryAnnotationRange";
+    type Params = QueryAnnotationRangeParams;
+    type Result = QueryAnnotationRangeResult;
+}
+
+pub type QueryAnnotationRangeResult = QueryAnnotationTreeResult;
+#[derive(Debug, Serialize, Deserialize)]
+pub struct QueryAnnotationRangeParams {
+    pub text_document: lsp_types::TextDocumentIdentifier,
+    pub range: lsp_types::Range,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct AnnotationTuple<Idx = lsp_types::Location> {
+    pub range: Idx,
+    pub annotation: Annotation,
 }

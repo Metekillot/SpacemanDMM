@@ -845,7 +845,7 @@ fn find_return_type(code: &dm::ast::Block) -> Option<Vec<Ident>> {
         {
             if name.as_str() == "SpacemanDMM_return_type" {
                 if let Some(dm::ast::Term::Prefab(fab)) = value.as_term() {
-                    let bits: Vec<_> = fab.path.iter().map(|(_, name)| name.to_owned()).collect();
+                    let bits: Vec<_> = fab.path.iter().map(|segment| segment.ident.to_owned()).collect();
                     return Some(bits);
                 }
             }

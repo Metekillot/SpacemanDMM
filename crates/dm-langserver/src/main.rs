@@ -35,23 +35,21 @@ mod jrpc_io;
 mod symbol_search;
 
 use crate::extras::{
-    QueryAnnotationTree, QueryAnnotationTreeResult, QueryObjectTree, Reparse, SetTraceVsc,
-    StartDebugger,
+    QueryAnnotationRange, QueryAnnotationTree, QueryAnnotationTreeResult, QueryObjectTree,
+    Reparse, SetTraceVsc, StartDebugger, QueryAnnotationRangeResult, AnnotationTuple
 };
-use crate::macros::OneOrTwoLoc::{self, OneLoc};
 use dm::annotation::{Annotation, AnnotationTree};
 use dm::ast::Ident;
 use dm::objtree::TypeRef;
-use dm::{FileId, Location};
+use dm::FileId;
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use jsonrpc::{Call, Output, Response};
 use lsp_types::{notification::*, request::*, *};
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
-use std::ops::IndexMut;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use url::Url;
 
 fn main() {
@@ -292,6 +290,8 @@ struct Engine {
     annotations: HashMap<Url, (FileId, FileId, Rc<AnnotationTree>)>,
     diagnostics_tracker: Arc<Mutex<DiagnosticsTracker>>,
 
+    url_cache: Arc<RwLock<HashMap<FileId, Url>>>,
+
     client_caps: ClientCaps,
     extools_dll: Option<String>,
     debug_server_dll: Option<String>,
@@ -314,6 +314,8 @@ impl Engine {
 
             annotations: Default::default(),
             diagnostics_tracker: Arc::new(Mutex::new(Default::default())),
+
+            url_cache: Arc::new(RwLock::new(HashMap::new())),
 
             client_caps: Default::default(),
             extools_dll: None,
@@ -354,13 +356,22 @@ impl Engine {
     }
 
     fn file_url(&self, file: dm::FileId) -> Result<Url, jsonrpc::Error> {
-        if let Some(ref root) = self.root {
-            root.join(&self.context.file_path(file).display().to_string())
-                .map_err(|e| invalid_request(format!("error in file_url: {e}")))
-        } else {
-            Url::parse(&self.context.file_path(file).display().to_string())
-                .map_err(|e| invalid_request(format!("error in rootless file_url {e}")))
+        {
+            let cache = self.url_cache.read().unwrap();
+            if let Some(url) = cache.get(&file) {
+                return Ok(url.clone());
+            }
         }
+        let path_str = self.context.file_path(file).display().to_string();
+        let url = if let Some(ref root) = self.root {
+            root.join(&path_str)
+                .map_err(|e| invalid_request(format!("error in file_url: {e}")))?
+        } else {
+            Url::parse(&path_str)
+                .map_err(|e| invalid_request(format!("error in rootless file_url {e}")))?
+        };
+        self.url_cache.write().unwrap().insert(file, url.clone());
+        Ok(url)
     }
 
     fn location_link(&self, loc: dm::Location) -> Result<String, jsonrpc::Error> {
@@ -375,34 +386,25 @@ impl Engine {
 
     fn convert_location(
         &self,
-        loc: macros::OneOrTwoLoc,
+        loc: dm::Location,
         docs: &dm::docs::DocCollection,
         if_builtin: &[&str],
     ) -> Result<lsp_types::Location, jsonrpc::Error> {
-        Ok(match loc {
-            OneOrTwoLoc::OneLoc(one_loc) => lsp_types::Location {
-                uri: {
-                let temp;
-                Url::parse(&format!(
-                    "dm://docs/reference.dm#{}",
-                    if let dm::docs::BuiltinDocs::ReferenceHash(hash) = docs.builtin_docs {
-                        hash
+        Ok({
+            lsp_types::Location {
+                uri: if !loc.is_builtins() {
+                    self.file_url(loc.file)?
+                } else {
+                    let hash = if let dm::docs::BuiltinDocs::ReferenceHash(h) = &docs.builtin_docs {
+                        h
                     } else {
-                        temp = if_builtin.join("");
-                        &temp
-                    }
-                ))
-                .map_err(invalid_request)?
-            },
-                range: location_to_range(one_loc),
-            },
-            OneOrTwoLoc::TwoLoc(start, end) => lsp_types::Location {
-                uri: self.file_url(start.file)?,
-                range: lsp_types::Range::new(
-                    location_to_position(start),
-                    location_to_position(end),
-                ),
-            },
+                        ""
+                    };
+                    Url::parse(&format!("dm://docs/reference.dm#{}", hash))
+                        .map_err(|e| invalid_request(e.to_string()))?
+                },
+                range: location_to_range(loc),
+            }
         })
     }
 
@@ -433,7 +435,7 @@ impl Engine {
             name: ty.path.to_owned(),
             kind: lsp_types::SymbolKind::CLASS,
             location: self
-                .convert_location(OneLoc(ty.location), &ty.docs, &[&ty.path])
+                .convert_location(ty.location, &ty.docs, &[&ty.path])
                 .ok(),
             vars: Vec::new(),
             procs: Vec::new(),
@@ -463,7 +465,7 @@ impl Engine {
                 },
                 location: self
                     .convert_location(
-                        OneLoc(var.value.location),
+                        var.value.location,
                         &var.value.docs,
                         &[&ty.path, "/var/", name],
                     )
@@ -477,11 +479,9 @@ impl Engine {
         for (name, proc) in ty.procs.iter() {
             let mut is_verb = proc.declaration.as_ref().map(|d| d.kind.is_verb());
             let loc = || match proc.main_value().location.is_builtins() {
-                true => OneOrTwoLoc::OneLoc(proc.main_value().location),
-                false => {
-                    let r = proc.main_value().body_range.clone().unwrap();
-                    OneOrTwoLoc::TwoLoc(r.start, r.end)
-                },
+                true => proc.main_value().location,
+                false =>
+                    proc.main_value().body_range.clone().unwrap().start,
             };
             for value in proc.value.iter() {
                 entry.procs.push(extras::ObjectTreeProc {
@@ -534,6 +534,8 @@ impl Engine {
     // Environment tracking
 
     fn parse_environment(&mut self, environment: PathBuf) -> Result<(), jsonrpc::Error> {
+        self.url_cache.write().unwrap().clear();
+
         // handle the parsing
         let original_start = std::time::Instant::now();
         let mut start = original_start;
@@ -859,7 +861,7 @@ impl Engine {
     {
         let mut found = None;
         let mut proc_name = None;
-        if_annotation! { Annotation::ProcBody(proc_path, idx) in iter; {
+        if_annotation! { Annotation::ProcBody { idents: proc_path, arity: idx } in iter; {
             // chop off proc name and 'proc/' or 'verb/' if it's there
             // TODO: factor this logic somewhere
             let mut proc_path = &proc_path[..];
@@ -875,7 +877,7 @@ impl Engine {
             found = self.objtree.type_by_path(proc_path);
         }}
         if found.is_none() {
-            if_annotation! { Annotation::TreeBlock(tree_path) in iter; {
+            if_annotation! { Annotation::TreeBlock { idents: tree_path } in iter; {
                 // cut off if we're in a declaration block
                 let mut tree_path = &tree_path[..];
                 match tree_path.split_last() {
@@ -900,7 +902,7 @@ impl Engine {
     {
         // local variables
         for (span, annotation) in iter.clone() {
-            if let Annotation::LocalVarScope(var_type, name) = annotation {
+            if let Annotation::LocalVarScope { var: var_type, ident: name } = annotation {
                 if name == var_name {
                     return UnscopedVar::Local {
                         loc: span.start,
@@ -1005,7 +1007,7 @@ impl Engine {
 
         let iter = annotations.get_location(location);
         match_annotation! { iter;
-            Annotation::Variable(path) => {
+            Annotation::Variable { idents: path } => {
                 let mut current = self.objtree.root();
                 let (var_name, most) = path.split_last().unwrap();
                 for part in most {
@@ -1021,7 +1023,7 @@ impl Engine {
                     symbol_id = Some(decl.id);
                 }
             },
-            Annotation::ProcHeader(parts, _) => {
+            Annotation::ProcHeader { idents: parts, .. } => {
                 let mut current = self.objtree.root();
                 let (proc_name, most) = parts.split_last().unwrap();
                 for part in most {
@@ -1037,12 +1039,12 @@ impl Engine {
                     symbol_id = Some(decl.id);
                 }
             },
-            Annotation::TreePath(absolute, parts) => {
+            Annotation::TreePath { is_absolute: absolute, idents: parts } => {
                 if let Some(ty) = self.objtree.type_by_path(completion::combine_tree_path(&iter, *absolute, parts)) {
                     symbol_id = Some(ty.id);
                 }
             },
-            Annotation::TypePath(parts) => {
+            Annotation::TypePath { path: parts } => {
                 match self.follow_type_path(&iter, parts) {
                     // '/datum/proc/foo'
                     Some(completion::TypePathResult { ty, decl: _, proc: Some((proc_name, _)) }) => {
@@ -1057,7 +1059,7 @@ impl Engine {
                     _ => {}
                 }
             },
-            Annotation::UnscopedCall(proc_name) => {
+            Annotation::UnscopedCall { ident: proc_name } => {
                 let (ty, _) = self.find_type_context(&iter);
                 let mut next = ty.or_else(|| Some(self.objtree.root()));
                 while let Some(ty) = next {
@@ -1070,7 +1072,7 @@ impl Engine {
                     next = ty.parent_type();
                 }
             },
-            Annotation::UnscopedVar(var_name) => {
+            Annotation::UnscopedVar { ident: var_name } => {
                 let (ty, proc_name) = self.find_type_context(&iter);
                 match self.find_unscoped_var(&iter, ty, proc_name, var_name) {
                     UnscopedVar::Parameter { .. } => {
@@ -1087,7 +1089,7 @@ impl Engine {
                     UnscopedVar::None => {}
                 }
             },
-            Annotation::ScopedCall(priors, proc_name) => {
+            Annotation::ScopedCall { scope: priors, ident: proc_name } => {
                 let mut next = self.find_scoped_type(&iter, priors);
                 while let Some(ty) = next {
                     if let Some(proc) = ty.procs.get(proc_name) {
@@ -1099,7 +1101,7 @@ impl Engine {
                     next = ty.parent_type_without_root();
                 }
             },
-            Annotation::ScopedVar(priors, var_name) => {
+            Annotation::ScopedVar { scope: priors, ident: var_name } => {
                 let mut next = self.find_scoped_type(&iter, priors);
                 while let Some(ty) = next {
                     if let Some(var) = ty.vars.get(var_name) {
@@ -1385,6 +1387,7 @@ impl Engine {
         StartDebugger;
         QueryObjectTree;
         QueryAnnotationTree;
+        QueryAnnotationRange;
     }
 
     // ------------------------------------------------------------------------
@@ -1476,20 +1479,82 @@ impl Engine {
         let url = params.text_document.uri;
         let pos = params.position;
 
-        // get_annotations automatically resolves the correct file ID
         let Ok((_, file_id, tree)) = self.get_annotations(&url) else {
             return Err(invalid_request("couldn't retrieve annotations"));
         };
-
-        // Apply the +1 offset since LSP is 0-based and dm::Location is 1-based
-        let mut anno_at = tree.get_location(dm::Location {
-            file: file_id,
-            line: pos.line + 1,
-            column: pos.character as u16 + 1,
-        });
+        let to_lsp_pos = |loc: dm::Location| -> lsp_types::Position {
+            lsp_types::Position {
+                line: loc.line.saturating_sub(1),
+                character: loc.column.saturating_sub(1) as u32,
+            }
+        };
+        let anno_at: Vec<AnnotationTuple<lsp_types::Location>> = tree
+            .get_location(dm::Location {
+                file: file_id,
+                line: pos.line + 1,
+                column: pos.character as u16 + 1,
+            })
+            .map(|(range, annotation)| AnnotationTuple {
+                range: lsp_types::Location {
+                    uri: url.clone(),
+                    range: lsp_types::Range {
+                        start: to_lsp_pos(range.start),
+                        end: to_lsp_pos(range.end),
+                    },
+                },
+                annotation: annotation.clone(),
+            })
+            .collect();
 
         Ok(QueryAnnotationTreeResult {
-            outputAnnotations: Some(format!("{:?}", anno_at.collect::<Vec<_>>())),
+            outputAnnotations: Some(anno_at)
+        })
+    }
+
+    fn QueryAnnotationRange(
+        &mut self,
+        params: P<QueryAnnotationRange>,
+    ) -> R<QueryAnnotationRange> {
+        let url = params.text_document.uri;
+        let range = params.range;
+
+        let Ok((_, file_id, tree)) = self.get_annotations(&url) else {
+            return Err(invalid_request("couldn't retrieve annotations"));
+        };
+        let to_lsp_pos = |loc: dm::Location| -> lsp_types::Position {
+            lsp_types::Position {
+                line: loc.line.saturating_sub(1),
+                character: loc.column.saturating_sub(1) as u32,
+            }
+        };
+        let start = dm::Location {
+            file: file_id,
+            line: range.start.line + 1,
+            column: range.start.character as u16 + 1,
+        };
+        let end = dm::Location {
+            file: file_id,
+            line: range.end.line + 1,
+            column: range.end.character as u16 + 1,
+        };
+        let anno_at: Vec<AnnotationTuple<lsp_types::Location>> = tree
+            .get_range(start..end)
+            .map(|(range, annotation)| AnnotationTuple {
+                range:
+                    lsp_types::Location {
+                        uri: url.clone(),
+                        range: lsp_types::Range {
+                            start: to_lsp_pos(range.start),
+                            end: to_lsp_pos(range.end),
+                        },
+                    },
+
+                annotation: annotation.clone(),
+            })
+            .collect();
+
+        Ok(QueryAnnotationRangeResult {
+            outputAnnotations: Some(anno_at),
         })
     }
 
@@ -1512,7 +1577,7 @@ impl Engine {
                         name: name.to_string(),
                         kind: SymbolKind::CONSTANT,
                         location: self.convert_location(
-                            OneLoc(range.start),
+                            range.start,
                             define.docs(),
                             &["/DM/preprocessor/", name],
                         )?,
@@ -1529,7 +1594,7 @@ impl Engine {
                 results.push(SymbolInformation {
                     name: ty.name().to_owned(),
                     kind: SymbolKind::CLASS,
-                    location: self.convert_location(OneLoc(ty.location), &ty.docs, &[&ty.path])?,
+                    location: self.convert_location(ty.location, &ty.docs, &[&ty.path])?,
                     container_name: Some(ty.parent_path_str().to_owned()),
                     tags: None,
                     deprecated: None,
@@ -1546,7 +1611,7 @@ impl Engine {
                             name: var_name.to_string(),
                             kind: SymbolKind::FIELD,
                             location: self.convert_location(
-                                OneLoc(decl.location),
+                                decl.location,
                                 &tv.value.docs,
                                 &[&ty.path, "/var/", var_name],
                             )?,
@@ -1571,7 +1636,7 @@ impl Engine {
                                 SymbolKind::METHOD
                             },
                             location: self.convert_location(
-                                OneLoc(decl.location),
+                                decl.location,
                                 &pv.main_value().docs,
                                 &[&ty.path, "/proc/", proc_name],
                             )?,
@@ -1604,7 +1669,7 @@ impl Engine {
                 results.push(format!("{annotation:?}"));
             }
             match annotation {
-                Annotation::Variable(path) if !path.is_empty() => {
+                Annotation::Variable { idents: path } if !path.is_empty() => {
                     let objtree = &self.objtree;
                     let mut current = objtree.root();
                     let (last, most) = path.split_last().unwrap();
@@ -1654,7 +1719,7 @@ impl Engine {
                         results.push(ds);
                     }
                 },
-                Annotation::ProcHeader(path, _idx) if !path.is_empty() => {
+                Annotation::ProcHeader { idents: path, .. } if !path.is_empty() => {
                     let objtree = &self.objtree;
                     let mut current = objtree.root();
                     let (last, most) = path.split_last().unwrap();
@@ -1716,7 +1781,7 @@ impl Engine {
                         results.push(ds);
                     }
                 },
-                Annotation::UnscopedVar(var_name) if symbol_id.is_some() => {
+                Annotation::UnscopedVar { ident: var_name } if symbol_id.is_some() => {
                     let (ty, proc_name) = self.find_type_context(&iter);
                     if let UnscopedVar::Variable { ty, .. } =
                         self.find_unscoped_var(&iter, ty, proc_name, var_name)
@@ -1730,16 +1795,16 @@ impl Engine {
                         }
                     }
                 },
-                Annotation::UnscopedCall(proc_name) if symbol_id.is_some() => {
+                Annotation::UnscopedCall { ident: proc_name } if symbol_id.is_some() => {
                     let (ty, _) = self.find_type_context(&iter);
                     let next = ty.or_else(|| Some(self.objtree.root()));
                     results.append(&mut self.construct_proc_hover(proc_name, next, false)?);
                 },
-                Annotation::ScopedCall(priors, proc_name) if symbol_id.is_some() => {
+                Annotation::ScopedCall { scope: priors, ident: proc_name } if symbol_id.is_some() => {
                     let next = self.find_scoped_type(&iter, priors);
                     results.append(&mut self.construct_proc_hover(proc_name, next, true)?);
                 },
-                Annotation::ScopedVar(priors, var_name) if symbol_id.is_some() => {
+                Annotation::ScopedVar { scope: priors, ident: var_name } if symbol_id.is_some() => {
                     let next = self.find_scoped_type(&iter, priors);
                     results.append(&mut self.construct_var_hover(var_name, next, true)?);
                 },
@@ -1773,11 +1838,11 @@ impl Engine {
 
         let iter = annotations.get_location(location);
         match_annotation! { iter;
-            Annotation::TreePath(absolute, parts) => {
+            Annotation::TreePath { is_absolute: absolute, idents: parts } => {
                 let full_path: Vec<&str> = completion::combine_tree_path(&iter, *absolute, parts).collect();
 
                 if let Some(ty) = self.objtree.type_by_path(full_path.iter().cloned()) {
-                    results.push(self.convert_location(OneLoc(ty.location),&ty.docs,&[&ty.path])?);
+                    results.push(self.convert_location(ty.location,&ty.docs,&[&ty.path])?);
                 } else if let Some((&proc_name, prefix)) = full_path.split_last() {
                     // If it's not a type, try to find the proc equivalent. Start
                     // at the parent type so that this is a decent shortcut for
@@ -1789,67 +1854,67 @@ impl Engine {
                     }
                     while let Some(ty) = next {
                         if let Some(proc) = ty.procs.get(proc_name) {
-                            results.push(self.convert_location(OneLoc(proc.main_value().location),&proc.main_value().docs,&[&ty.path, "/proc/", proc_name])?);
+                            results.push(self.convert_location(proc.main_value().location,&proc.main_value().docs,&[&ty.path, "/proc/", proc_name])?);
                             break;
                         }
                         next = ty.parent_type();
                     }
                 }
             },
-            Annotation::TypePath(parts) => {
+            Annotation::TypePath { path: parts } => {
                 match self.follow_type_path(&iter, parts) {
                     // '/datum/proc/foo'
                     Some(completion::TypePathResult { ty, decl: _, proc: Some((proc_name, proc)) }) => {
-                        results.push(self.convert_location(OneLoc(proc.location),&proc.docs,&[&ty.path, "/proc/", proc_name])?);
+                        results.push(self.convert_location(proc.location,&proc.docs,&[&ty.path, "/proc/", proc_name])?);
                     },
                     // 'datum/bar'
                     Some(completion::TypePathResult { ty, decl: None, proc: None }) => {
-                        results.push(self.convert_location(OneLoc(ty.location),&ty.docs,&[&ty.path])?);
+                        results.push(self.convert_location(ty.location,&ty.docs,&[&ty.path])?);
                     },
                     _ => {}
                 }
             },
-            Annotation::UnscopedCall(proc_name) => {
+            Annotation::UnscopedCall { ident: proc_name } => {
                 let (ty, _) = self.find_type_context(&iter);
                 let mut next = ty.or_else(|| Some(self.objtree.root()));
                 while let Some(ty) = next {
                     if let Some(proc) = ty.procs.get(proc_name) {
-                        results.push(self.convert_location(OneLoc(proc.main_value().location),&proc.main_value().docs,&[&ty.path, "/proc/", proc_name])?);
+                        results.push(self.convert_location(proc.main_value().location,&proc.main_value().docs,&[&ty.path, "/proc/", proc_name])?);
                         break;
                     }
                     next = ty.parent_type();
                 }
             },
-            Annotation::UnscopedVar(var_name) => {
+            Annotation::UnscopedVar { ident: var_name } => {
                 let (ty, proc_name) = self.find_type_context(&iter);
                 match self.find_unscoped_var(&iter, ty, proc_name, var_name) {
                     UnscopedVar::Parameter { ty, proc, param } => {
-                        results.push(self.convert_location(OneLoc(param.location),&Default::default(),&[&ty.path, "/proc/", proc])?);
+                        results.push(self.convert_location(param.location,&Default::default(),&[&ty.path, "/proc/", proc])?);
                     },
                     UnscopedVar::Variable { ty, var } => {
-                        results.push(self.convert_location(OneLoc(var.value.location),&var.value.docs,&[&ty.path, "/var/", var_name])?);
+                        results.push(self.convert_location(var.value.location,&var.value.docs,&[&ty.path, "/var/", var_name])?);
                     },
                     UnscopedVar::Local { loc, .. } => {
-                        results.push(self.convert_location(OneLoc(dm::Location { file: real_file_id, ..loc }),&Default::default(),&[])?);
+                        results.push(self.convert_location(dm::Location { file: real_file_id, ..loc },&Default::default(),&[])?);
                     },
                     UnscopedVar::None => {}
                 }
             },
-            Annotation::ScopedCall(priors, proc_name) => {
+            Annotation::ScopedCall { scope: priors, ident: proc_name } => {
                 let mut next = self.find_scoped_type(&iter, priors);
                 while let Some(ty) = next {
                     if let Some(proc) = ty.procs.get(proc_name) {
-                        results.push(self.convert_location(OneLoc(proc.main_value().location),&proc.main_value().docs,&[&ty.path, "/proc/", proc_name])?);
+                        results.push(self.convert_location(proc.main_value().location,&proc.main_value().docs,&[&ty.path, "/proc/", proc_name])?);
                         break;
                     }
                     next = ty.parent_type_without_root();
                 }
             },
-            Annotation::ScopedVar(priors, var_name) => {
+            Annotation::ScopedVar { scope: priors, ident: var_name } => {
                 let mut next = self.find_scoped_type(&iter, priors);
                 while let Some(ty) = next {
                     if let Some(var) = ty.vars.get(var_name) {
-                        results.push(self.convert_location(OneLoc(var.value.location),&var.value.docs,&[&ty.path, "/var/", var_name])?);
+                        results.push(self.convert_location(var.value.location,&var.value.docs,&[&ty.path, "/var/", var_name])?);
                         break;
                     }
                     next = ty.parent_type_without_root();
@@ -1866,7 +1931,7 @@ impl Engine {
                         let mut next = ty.parent_type();
                         while let Some(ty) = next {
                             if let Some(proc) = ty.procs.get(proc_name) {
-                                results.push(self.convert_location(OneLoc(proc.main_value().location),&proc.main_value().docs,&[&ty.path, "/proc/", proc_name])?);
+                                results.push(self.convert_location(proc.main_value().location,&proc.main_value().docs,&[&ty.path, "/proc/", proc_name])?);
                                 break;
                             }
                             next = ty.parent_type();
@@ -1874,13 +1939,13 @@ impl Engine {
                     } else if let Some(proc) = ty.procs.get(proc_name) {
                         // override, go to the previous version of the proc
                         if let Some(parent) = proc.value.get(idx - 1) {
-                            results.push(self.convert_location(OneLoc(parent.location),&parent.docs,&[&ty.path, "/proc/", proc_name])?);
+                            results.push(self.convert_location(parent.location,&parent.docs,&[&ty.path, "/proc/", proc_name])?);
                         }
                     }
                 }
             },
             Annotation::MacroUse { name, definition_location, .. } => {
-                results.push(self.convert_location(OneLoc(*definition_location),&Default::default(),&["/DM/preprocessor/", name])?);
+                results.push(self.convert_location(*definition_location,&Default::default(),&["/DM/preprocessor/", name])?);
             },
         }
 
@@ -1905,7 +1970,7 @@ impl Engine {
 
         let iter = annotations.get_location(location);
         match_annotation! { iter;
-            Annotation::UnscopedVar(var_name) => {
+            Annotation::UnscopedVar { ident: var_name } => {
                 let (ty, proc_name) = self.find_type_context(&iter);
                 match self.find_unscoped_var(&iter, ty, proc_name, var_name) {
                     UnscopedVar::Parameter { param, .. } => {
@@ -1922,7 +1987,7 @@ impl Engine {
                     UnscopedVar::None => {}
                 }
             },
-            Annotation::ScopedVar(priors, var_name) => {
+            Annotation::ScopedVar { scope: priors, ident: var_name } => {
                 let mut next = self.find_scoped_type(&iter, priors);
                 while let Some(ty) = next {
                     if let Some(var) = ty.get().vars.get(var_name) {
@@ -1939,7 +2004,7 @@ impl Engine {
         if type_path.is_empty() {
             Ok(None)
         } else if let Some(ty) = self.objtree.type_by_path(type_path) {
-            let ty_loc = self.convert_location(OneLoc(ty.location), &ty.docs, &[&ty.path])?;
+            let ty_loc = self.convert_location(ty.location, &ty.docs, &[&ty.path])?;
             Ok(Some(GotoDefinitionResponse::Scalar(ty_loc)))
         } else {
             Ok(None)
@@ -1962,7 +2027,7 @@ impl Engine {
         } else {
             let mut output = Vec::new();
             for each in result {
-                output.push(self.convert_location(OneLoc(*each), &Default::default(), &[])?);
+                output.push(self.convert_location(*each, &Default::default(), &[])?);
             }
             Ok(Some(output))
         }
@@ -1984,7 +2049,7 @@ impl Engine {
         } else {
             let mut output = Vec::new();
             for each in result {
-                output.push(self.convert_location(OneLoc(*each), &Default::default(), &[])?);
+                output.push(self.convert_location(*each, &Default::default(), &[])?);
             }
             Ok(Some(GotoDefinitionResponse::Array(output)))
         }
@@ -2004,42 +2069,43 @@ impl Engine {
 
         match_annotation! { iter;
             // happy path annotations
-            Annotation::TreePath(absolute, parts) => {
+            Annotation::TreePath { is_absolute: absolute, idents: parts } => {
                 let (query, parts) = parts.split_last().unwrap();
                 let path = completion::combine_tree_path(&iter, *absolute, parts);
                 let (exact, ty) = self.objtree.type_by_path_approx(path);
                 self.tree_completions(&mut results, exact, ty, query);
                 any_annotation = true;
             },
-            Annotation::TypePath(parts) => {
-                let ((last_op, query), parts) = parts.split_last().unwrap();
+            Annotation::TypePath { path: parts } => {
+                let (last_seg, parts) = parts.split_last().unwrap();
+                let (last_op, query) = (&last_seg.op, &last_seg.ident);
                 self.path_completions(&mut results, &iter, parts, *last_op, query);
                 any_annotation = true;
             },
-            Annotation::UnscopedCall(query) |
-            Annotation::UnscopedVar(query) => {
+            Annotation::UnscopedCall { ident: query } |
+            Annotation::UnscopedVar { ident: query } => {
                 self.unscoped_completions(&mut results, &iter, query);
                 any_annotation = true;
             },
-            Annotation::ScopedCall(priors, query) |
-            Annotation::ScopedVar(priors, query) => {
+            Annotation::ScopedCall { scope: priors, ident: query } |
+            Annotation::ScopedVar { scope: priors, ident: query } => {
                 self.scoped_completions(&mut results, &iter, priors, query);
                 any_annotation = true;
             },
             // error annotations, overrides anything else
-            Annotation::ScopedMissingIdent(priors) => {
+            Annotation::ScopedMissingIdent { idents: priors } => {
                 results.clear();
                 self.scoped_completions(&mut results, &iter, priors, "");
                 any_annotation = true;
                 break;
             },
-            Annotation::IncompleteTypePath(parts, last_op) => {
+            Annotation::IncompleteTypePath { path: parts, op: last_op } => {
                 results.clear();
                 self.path_completions(&mut results, &iter, parts, *last_op, "");
                 any_annotation = true;
                 break;
             },
-            Annotation::IncompleteTreePath(absolute, parts) => {
+            Annotation::IncompleteTreePath { is_absolute: absolute, idents: parts } => {
                 results.clear();
                 let path = completion::combine_tree_path(&iter, *absolute, parts);
                 let (exact, ty) = self.objtree.type_by_path_approx(path);
@@ -2083,9 +2149,9 @@ impl Engine {
         let iter = annotations.get_location(location);
         let mut result = None;
 
-        if_annotation! { &Annotation::ProcArguments(ref priors, ref proc_name, mut idx) in iter; {
+        if_annotation! { &Annotation::ProcArguments { scope: ref priors, ident: ref proc_name, arity: mut idx } in iter; {
             // take the specific argument we're working on
-            if_annotation! { Annotation::ProcArgument(i) in iter; {
+            if_annotation! { Annotation::ProcArgument { index: i } in iter; {
                 idx = *i;
             }}
 
@@ -2195,7 +2261,7 @@ impl Engine {
                 let range = span_to_range(start..end);
                 let selection_range = location_to_range(start);
                 match annotation {
-                    Annotation::TreeBlock(path) => {
+                    Annotation::TreeBlock { idents: path } => {
                         if path.is_empty() {
                             continue;
                         }
@@ -2211,7 +2277,7 @@ impl Engine {
                             children: Some(find_document_symbols(iter, end, path.len())),
                         });
                     },
-                    Annotation::Variable(path) => {
+                    Annotation::Variable { idents: path } => {
                         let (name, detail) = name_and_detail(path, skip_front);
                         result.push(DocumentSymbol {
                             name,
@@ -2224,7 +2290,7 @@ impl Engine {
                             children: None,
                         });
                     },
-                    Annotation::ProcBody(path, _) => {
+                    Annotation::ProcBody { idents: path, .. } => {
                         if path.is_empty() {
                             continue;
                         }
@@ -2247,7 +2313,7 @@ impl Engine {
                             children: Some(find_document_symbols(iter, end, 0)),
                         });
                     },
-                    Annotation::LocalVarScope(_, name) => {
+                    Annotation::LocalVarScope { ident: name, .. } => {
                         result.push(DocumentSymbol {
                             name: name.to_string(),
                             detail: None,
@@ -2259,7 +2325,7 @@ impl Engine {
                             children: None,
                         });
                     },
-                    Annotation::MacroDefinition(name) => result.push(DocumentSymbol {
+                    Annotation::MacroDefinition { ident: name } => result.push(DocumentSymbol {
                         name: name.to_string(),
                         detail: None,
                         kind: SymbolKind::CONSTANT,
@@ -2299,7 +2365,7 @@ impl Engine {
                 (
                     x.0.start,
                     std::cmp::Reverse(x.0.end),
-                    if matches!(x.1, Annotation::TreeBlock(_)) {
+                    if matches!(x.1, Annotation::TreeBlock { .. }) {
                         0
                     } else {
                         1
@@ -2370,7 +2436,7 @@ impl Engine {
                     continue;
                 }
                 match annotation {
-                    Annotation::Include(path) | Annotation::Resource(path) => {
+                    Annotation::Include { path } | Annotation::Resource { path } => {
                         let pathbuf = if path.is_relative() {
                             std::env::current_dir().map_err(invalid_request)?.join(path)
                         } else {
@@ -2422,7 +2488,7 @@ impl Engine {
             .objtree
             .find(&params.path)
             .ok_or_else(|| invalid_request(format!("Unknown type path {:?}", params.path)))?;
-        if let Some(recurse) = params.recursive {
+        if let Some(_recurse) = params.recursive {
             Ok(self.objtree_recurse(ty))
         } else {
         Ok(self.objtree_with_placeholders(ty))

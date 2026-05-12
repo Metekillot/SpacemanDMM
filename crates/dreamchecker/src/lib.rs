@@ -895,7 +895,7 @@ impl<'o> AnalyzeObjectTree<'o> {
                 if name == "SpacemanDMM_return_type" {
                     if let Some(Term::Prefab(fab)) = value.as_term() {
                         let bits: Vec<_> =
-                            fab.path.iter().map(|(_, name)| name.to_owned()).collect();
+                            fab.path.iter().map(|segment| segment.ident.to_owned()).collect();
                         let ty = self.static_type(statement.location, &bits);
                         self.return_type.insert(proc, TypeExpr::from(ty));
                     } else {

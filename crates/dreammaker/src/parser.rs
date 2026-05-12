@@ -626,7 +626,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         let start = self.updated_location();
         take_match!(self {
             Token::Ident(i, _) => {
-                self.annotate(start, || Annotation::InSequence(idx));
+                self.annotate(start, || Annotation::InSequence { index: idx });
                 success(i)
             },
         } else try_another())
@@ -718,7 +718,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             None => {
                 slash_loc.column += 1;
                 self.annotate_precise(slash_loc..slash_loc, || {
-                    Annotation::IncompleteTreePath(absolute, parts.clone())
+                    Annotation::IncompleteTreePath { is_absolute: absolute, idents: parts.clone() }
                 });
                 self.context
                     .register_error(self.error("path has no effect"));
@@ -742,13 +742,19 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
                 slash_loc.column += 1;
                 self.annotate_precise(slash_loc..slash_loc, || {
-                    Annotation::IncompleteTreePath(absolute || always_absolute, parts.clone())
+                    Annotation::IncompleteTreePath {
+                        is_absolute: absolute || always_absolute,
+                        idents: parts.clone(),
+                    }
                 });
             }
         }
 
         self.annotate(start, || {
-            Annotation::TreePath(absolute || always_absolute, parts.clone())
+            Annotation::TreePath {
+                is_absolute: absolute || always_absolute,
+                idents: parts.clone(),
+            }
         });
         success((absolute, parts))
     }
@@ -952,12 +958,9 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
                 let node = self.tree.get_path(current).to_owned();
                 self.annotate(start, || {
-                    Annotation::TreeBlock(reconstruct_path(
-                        &node,
-                        proc_builder,
-                        var_type.as_ref(),
-                        "",
-                    ))
+                    Annotation::TreeBlock {
+                        idents: reconstruct_path(&node, proc_builder, var_type.as_ref(), ""),
+                    }
                 });
                 SUCCESS
             },
@@ -975,12 +978,9 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 // will otherwise consume following whitespace resulting in a bad annotation range
                 let node = self.tree.get_path(current).to_owned();
                 self.annotate(entry_start, || {
-                    Annotation::Variable(reconstruct_path(
-                        &node,
-                        proc_builder,
-                        var_type.as_ref(),
-                        last_part,
-                    ))
+                    Annotation::Variable {
+                        idents: reconstruct_path(&node, proc_builder, var_type.as_ref(), last_part),
+                    }
                 });
 
                 // Allow `//!` doc comments at the end of the line.
@@ -1049,12 +1049,14 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                         var_type.input_type = input_type;
                         let node = self.tree.get_path(current).to_owned();
                         self.annotate(entry_start, || {
-                            Annotation::Variable(reconstruct_path(
-                                &node,
-                                proc_builder,
-                                Some(&var_type),
-                                last_part,
-                            ))
+                            Annotation::Variable {
+                                idents: reconstruct_path(
+                                    &node,
+                                    proc_builder,
+                                    Some(&var_type),
+                                    last_part,
+                                ),
+                            }
                         });
                         self.tree.declare_var(
                             current,
@@ -1281,11 +1283,11 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                         reconstruct_path(self.tree.get_path(current), proc_builder, None, name);
                     dest.insert(
                         entry_start..body_start,
-                        Annotation::ProcHeader(new_stack.to_vec(), idx),
+                        Annotation::ProcHeader { idents: new_stack.to_vec(), arity: idx },
                     );
                     dest.insert(
                         body_start..self.location,
-                        Annotation::ProcBody(new_stack.to_vec(), idx),
+                        Annotation::ProcBody { idents: new_stack.to_vec(), arity: idx },
                     );
                 }
                 if !absolute
@@ -1493,7 +1495,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             vec![statement]
         };
         for (loc, var_type, name) in vars {
-            self.annotate(loc, || Annotation::LocalVarScope(var_type, name));
+            self.annotate(loc, || Annotation::LocalVarScope { var: var_type, ident: name });
         }
         success(result.into_boxed_slice())
     }
@@ -2097,11 +2099,11 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         };
         let mut separator_loc = self.location;
         if let Some(ident) = self.ident_in_seq(parts.len())? {
-            parts.push((sep, ident));
+            parts.push(TypePathSegment { op: sep, ident });
         } else {
             separator_loc.column += 1;
             self.annotate_precise(separator_loc..separator_loc, || {
-                Annotation::IncompleteTypePath(parts.clone(), sep)
+                Annotation::IncompleteTypePath { path: parts.clone(), op: sep }
             });
         }
 
@@ -2109,21 +2111,21 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         while let Some(sep) = self.path_separator()? {
             let mut separator_loc = self.location;
             if let Some(ident) = self.ident_in_seq(parts.len())? {
-                parts.push((sep, ident));
+                parts.push(TypePathSegment { op: sep, ident });
             } else {
                 separator_loc.column += 1;
                 self.annotate_precise(separator_loc..separator_loc, || {
-                    Annotation::IncompleteTypePath(parts.clone(), sep)
+                    Annotation::IncompleteTypePath { path: parts.clone(), op: sep }
                 });
             }
         }
 
         // avoid problems with returning an empty Vec
         if parts.is_empty() {
-            parts.push((PathOp::Slash, ident!("__PARSE_ERROR__")));
+            parts.push(TypePathSegment { op: PathOp::Slash, ident: ident!("__PARSE_ERROR__") });
         }
 
-        self.annotate(start, || Annotation::TypePath(parts.clone()));
+        self.annotate(start, || Annotation::TypePath { path: parts.clone() });
 
         // parse vars if we find them
         let mut vars = Vec::new();
@@ -2382,7 +2384,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                         // prefab
                         // TODO: arrange for this ident to end up in the prefab's annotation
                         Term::NewPrefab {
-                            prefab: require!(self.prefab_ex(vec![(PathOp::Dot, ident)])),
+                            prefab: require!(self.prefab_ex(vec![TypePathSegment {
+                            op: PathOp::Dot,
+                            ident
+                        }])),
                             args: self.arguments(&[], &ident!("New"))?,
                         }
                     } else {
@@ -2545,12 +2550,12 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 let first_token = self.updated_location();
                 match self.arguments(&[], &i)? {
                     Some(args) => {
-                        self.annotate_precise(start..first_token, || Annotation::UnscopedCall(i.clone()));
+                        self.annotate_precise(start..first_token, || Annotation::UnscopedCall { ident: i.clone() });
                         Term::Call(i, args)
                     },
                     None => {
                         belongs_to.push(i.clone());
-                        self.annotate(start, || Annotation::UnscopedVar(i.clone()));
+                        self.annotate(start, || Annotation::UnscopedVar { ident: i.clone() });
                         Term::Ident(i)
                     },
                 }
@@ -2568,7 +2573,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 if let Some(ident) = self.ident()? {
                     // prefab
                     // TODO: arrange for this ident to end up in the prefab's annotation
-                    Term::Prefab(require!(self.prefab_ex(vec![(PathOp::Dot, ident)])))
+                    Term::Prefab(require!(self.prefab_ex(vec![TypePathSegment {
+                        op: PathOp::Dot,
+                        ident
+                    }])))
                 } else if let Some(args) = self.arguments(&[], &ident!("."))? {
                     // .() call
                     Term::SelfCall(args)
@@ -2576,7 +2584,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                     // bare dot
                     dot_loc.column += 1;
                     self.annotate_precise(dot_loc..dot_loc, || {
-                        Annotation::IncompleteTypePath(Vec::new(), PathOp::Dot)
+                        Annotation::IncompleteTypePath { path: Vec::new(), op: PathOp::Dot }
                     });
                     self.annotate(start, || Annotation::ReturnVal);
                     Term::Ident(ident!("."))
@@ -2598,7 +2606,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             // term :: str_lit | num_lit
             Token::String(val) => Term::String(val),
             Token::Resource(val) => {
-                self.annotate_precise(start..start.add_columns(2 + val.len() as u16), || Annotation::Resource(val.as_str().into()));
+                self.annotate_precise(start..start.add_columns(2 + val.len() as u16), || Annotation::Resource { path: val.as_str().into() });
                 Term::Resource(val)
             },
             Token::Int(val) => Term::Int(val),
@@ -2690,7 +2698,9 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             None => {
                 index_op_loc.column += kind.name().len() as u16;
                 self.annotate_precise(index_op_loc..index_op_loc, || {
-                    Annotation::ScopedMissingIdent(belongs_to.clone())
+                    Annotation::ScopedMissingIdent {
+                        idents: belongs_to.clone(),
+                    }
                 });
                 // register the parse error, but keep going
                 self.context.register_error(self.describe_parse_error());
@@ -2704,7 +2714,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 if !belongs_to.is_empty() {
                     let past = std::mem::take(belongs_to);
                     self.annotate_precise(start..end, || {
-                        Annotation::ScopedCall(past, ident.clone())
+                        Annotation::ScopedCall {
+                            scope: past,
+                            ident: ident.clone(),
+                        }
                     });
                 }
                 match kind {
@@ -2715,7 +2728,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             None => {
                 if !belongs_to.is_empty() {
                     self.annotate_precise(start..end, || {
-                        Annotation::ScopedVar(belongs_to.clone(), ident.clone())
+                        Annotation::ScopedVar { scope: belongs_to.clone(), ident: ident.clone() }
                     });
                     belongs_to.push(ident.clone());
                 }
@@ -2748,7 +2761,9 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             None => {
                 index_op_loc.column += kind.name().len() as u16;
                 self.annotate_precise(index_op_loc..index_op_loc, || {
-                    Annotation::ScopedMissingIdent(belongs_to.clone())
+                    Annotation::ScopedMissingIdent {
+                        idents: belongs_to.clone(),
+                    }
                 });
                 // register the parse error, but keep going
                 self.context.register_error(self.describe_parse_error());
@@ -2759,7 +2774,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
         if !belongs_to.is_empty() {
             self.annotate_precise(start..end, || {
-                Annotation::ScopedVar(belongs_to.clone(), ident.clone())
+                Annotation::ScopedVar { scope: belongs_to.clone(), ident: ident.clone() }
             });
             belongs_to.push(ident.clone());
         }
@@ -2776,7 +2791,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         let result = self.separated(Punctuation::Comma, Punctuation::RParen, Some(()), |this| {
             let arg_start = this.location;
             let result = this.expression();
-            this.annotate(arg_start, || Annotation::ProcArgument(arguments.len()));
+            this.annotate(arg_start, || Annotation::ProcArgument { index: arguments.len() });
             match result {
                 Ok(Some(expr)) => {
                     arguments.push(expr);
@@ -2788,7 +2803,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         });
         let end = self.location; // location of the closing parenthesis
         self.annotate_precise(start..end, || {
-            Annotation::ProcArguments(parents.to_owned(), proc.clone(), arguments.len())
+            Annotation::ProcArguments { scope: parents.to_owned(), ident: proc.clone(), arity: arguments.len() }
         });
         match result {
             Ok(Some(_)) => success(arguments.into()),
@@ -2894,6 +2909,6 @@ fn reconstruct_path(
     }
     if !last.is_empty() {
         result.push(Ident::from_nonstatic(last));
-    }
+}
     result
 }

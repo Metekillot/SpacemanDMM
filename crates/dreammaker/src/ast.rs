@@ -957,14 +957,19 @@ impl<'a, T: fmt::Display> fmt::Display for FormatTreePath<'a, T> {
 }
 
 /// A series of identifiers separated by path operators.
-pub type TypePath = Vec<(PathOp, Ident)>;
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, GetSize)]
+pub struct TypePathSegment {
+    pub op: PathOp,
+    pub ident: Ident,
+}
+pub type TypePath = Vec<TypePathSegment>;
 
-pub struct FormatTypePath<'a>(pub &'a [(PathOp, Ident)]);
+pub struct FormatTypePath<'a>(pub &'a [TypePathSegment]);
 
 impl<'a> fmt::Display for FormatTypePath<'a> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         for each in self.0.iter() {
-            write!(f, "{}{}", each.0, each.1)?;
+            write!(f, "{}{}", each.op, each.ident)?;
         }
         Ok(())
     }
@@ -1332,7 +1337,7 @@ impl Term {
         match self {
             Term::Expr(e) => e.nameof(),
             Term::Ident(i) => Some(i),
-            Term::Prefab(fab) if fab.vars.is_empty() => Some(&fab.path.last()?.1),
+            Term::Prefab(fab) if fab.vars.is_empty() => Some(&fab.path.last()?.ident),
             Term::GlobalIdent(i) => Some(i),
             _ => None,
         }
@@ -1542,7 +1547,10 @@ impl VarSuffix {
             None
         } else {
             Some(Expression::from(Term::NewPrefab {
-                prefab: Box::new(Prefab::from(vec![(PathOp::Slash, ident!("list"))])),
+                prefab: Box::new(Prefab::from(vec![TypePathSegment {
+                    op: PathOp::Slash,
+                    ident: ident!("list"),
+                }])),
                 args: Some(args.into_boxed_slice()),
             }))
         }

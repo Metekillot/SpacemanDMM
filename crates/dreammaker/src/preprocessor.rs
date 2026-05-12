@@ -868,7 +868,7 @@ impl<'ctx> Preprocessor<'ctx> {
                             if let Some(annotations) = self.annotations.as_mut() {
                                 annotations.insert(
                                     include_loc..include_loc.add_columns(2 + path_str.len() as u16),
-                                    Annotation::Include(candidate.clone()),
+                                    Annotation::Include { path: candidate.clone() },
                                 );
                             }
 
@@ -918,7 +918,7 @@ impl<'ctx> Preprocessor<'ctx> {
                             annotations.insert(
                                 define_name_loc
                                     ..define_name_loc.add_columns(define_name.len() as u16),
-                                Annotation::MacroDefinition(define_name.to_owned()),
+                                Annotation::MacroDefinition { ident: define_name.to_owned() },
                             );
                         }
                         let mut params = Vec::new();
@@ -1416,3 +1416,4 @@ impl<'ctx> Iterator for Preprocessor<'ctx> {
         }
     }
 }
+
