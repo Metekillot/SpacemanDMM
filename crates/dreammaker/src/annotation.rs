@@ -103,6 +103,7 @@ pub enum Annotation {
         arity: usize,
     }, // Vec empty for unscoped call
     ProcArgument {
+        ident: Ident,
         index: usize,
     }, // where in the prog arguments we are
 }

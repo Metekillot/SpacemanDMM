@@ -35,18 +35,23 @@ mod jrpc_io;
 mod symbol_search;
 
 use crate::extras::{
-    QueryAnnotationRange, QueryAnnotationTree, QueryAnnotationTreeResult, QueryObjectTree,
-    Reparse, SetTraceVsc, StartDebugger, QueryAnnotationRangeResult, AnnotationTuple
+    AnnotationTuple, QueryAnnotationRange, QueryAnnotationRangeResult, QueryAnnotationTree,
+    QueryAnnotationTreeResult, QueryObjectTree, Reparse, SetTraceVsc, StartDebugger,
 };
+use dm::FileId;
 use dm::annotation::{Annotation, AnnotationTree};
 use dm::ast::Ident;
 use dm::objtree::TypeRef;
-use dm::FileId;
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use jsonrpc::futures::SinkExt;
 use jsonrpc::{Call, Output, Response};
 use lsp_types::{notification::*, request::*, *};
+use serde::Serialize;
+use std::any::Any;
 use std::collections::VecDeque;
 use std::collections::hash_map::Entry;
+use std::{default, thread};
+use std::fmt::Debug;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, RwLock};
@@ -55,7 +60,7 @@ use url::Url;
 fn main() {
     #![allow(unsafe_code)]
     unsafe {
-    std::env::set_var("RUST_BACKTRACE", "1");
+        std::env::set_var("RUST_BACKTRACE", "1");
     }
     eprintln!(
         "dm-langserver {}  Copyright (C) 2017-2025  Tad Hardesty",
@@ -315,7 +320,7 @@ impl Engine {
             annotations: Default::default(),
             diagnostics_tracker: Arc::new(Mutex::new(Default::default())),
 
-            url_cache: Arc::new(RwLock::new(HashMap::new())),
+            url_cache: Arc::new(Default::default()),
 
             client_caps: Default::default(),
             extools_dll: None,
@@ -437,9 +442,9 @@ impl Engine {
             location: self
                 .convert_location(ty.location, &ty.docs, &[&ty.path])
                 .ok(),
-            vars: Vec::new(),
-            procs: Vec::new(),
-            children: Vec::new(),
+            vars: None,
+            procs: None,
+            children: None,
             n_vars: ty.vars.len(),
             n_procs: ty.procs.len(),
             n_children: ty.len_children(),
@@ -449,10 +454,11 @@ impl Engine {
     fn objtree_with_vars_and_procs(&self, ty: TypeRef) -> extras::ObjectTreeType {
         let mut entry: extras::ObjectTreeType = self.objtree_stub(ty);
 
+        let mut var_vec: Vec<extras::ObjectTreeVar> = Vec::with_capacity(ty.vars.len());
         // vars
         for (name, var) in ty.vars.iter() {
             let is_declaration = var.declaration.is_some();
-            entry.vars.push(extras::ObjectTreeVar {
+            var_vec.push(extras::ObjectTreeVar {
                 name: name.to_string(),
                 kind: if var
                     .declaration
@@ -473,18 +479,15 @@ impl Engine {
                 is_declaration,
             });
         }
-        entry.vars.sort_by(|a, b| a.name.cmp(&b.name));
+        var_vec.sort_by(|a, b| a.name.cmp(&b.name));
+        entry.vars = Some(var_vec);
 
+        let mut proc_vec: Vec<extras::ObjectTreeProc> = Vec::with_capacity(ty.procs.len());
         // procs
         for (name, proc) in ty.procs.iter() {
             let mut is_verb = proc.declaration.as_ref().map(|d| d.kind.is_verb());
-            let loc = || match proc.main_value().location.is_builtins() {
-                true => proc.main_value().location,
-                false =>
-                    proc.main_value().body_range.clone().unwrap().start,
-            };
             for value in proc.value.iter() {
-                entry.procs.push(extras::ObjectTreeProc {
+                proc_vec.push(extras::ObjectTreeProc {
                     name: name.to_string(),
                     kind: if ty.is_root() {
                         lsp_types::SymbolKind::FUNCTION
@@ -494,14 +497,15 @@ impl Engine {
                         lsp_types::SymbolKind::METHOD
                     },
                     location: self
-                        .convert_location(loc(), &value.docs, &[&ty.path, "/proc/", name])
+                        .convert_location(value.location, &value.docs, &[&ty.path, "/proc/", name])
                         .ok(),
                     is_verb,
                 });
                 is_verb = None;
             }
         }
-        entry.procs.sort_by(|a, b| a.name.cmp(&b.name));
+        proc_vec.sort_by(|a, b| a.name.cmp(&b.name));
+        entry.procs = Some(proc_vec);
 
         entry
     }
@@ -510,10 +514,12 @@ impl Engine {
         let mut entry = self.objtree_with_vars_and_procs(ty);
 
         // child types
+        let mut type_vec: Vec<extras::ObjectTreeType> = Vec::with_capacity(ty.len_children());
         for child in ty.children() {
-            entry.children.push(self.objtree_recurse(child));
+            type_vec.push(self.objtree_recurse(child));
         }
-        entry.children.sort_by(|a, b| a.name.cmp(&b.name));
+        type_vec.sort_by(|a, b| a.name.cmp(&b.name));
+        entry.children = Some(type_vec);
 
         entry
     }
@@ -522,10 +528,12 @@ impl Engine {
         let mut entry = self.objtree_with_vars_and_procs(ty);
 
         // child types
+        let mut type_vec: Vec<extras::ObjectTreeType> = Vec::with_capacity(ty.len_children());
         for child in ty.children() {
-            entry.children.push(self.objtree_stub(child));
+            type_vec.push(self.objtree_stub(child));
         }
-        entry.children.sort_by(|a, b| a.name.cmp(&b.name));
+        type_vec.sort_by(|a, b| a.name.cmp(&b.name));
+        entry.children = Some(type_vec);
 
         entry
     }
@@ -534,7 +542,9 @@ impl Engine {
     // Environment tracking
 
     fn parse_environment(&mut self, environment: PathBuf) -> Result<(), jsonrpc::Error> {
-        self.url_cache.write().unwrap().clear();
+        {
+            self.url_cache.write().unwrap().clear();
+        }
 
         // handle the parsing
         let original_start = std::time::Instant::now();
@@ -699,13 +709,36 @@ impl Engine {
             );
         }
 
+        let to_cache = (&self.context).file_list().clone();
+        let cache = Arc::new(RwLock::new(HashMap::default()));
+        self.url_cache = cache.clone();
+        let root = self.root.clone();
+        std::thread::spawn(move || {
+            let mut cache_write = cache.write().unwrap();
+            let Some(r) = root else {
+                eprint!("skipping url cache population due to lack of root");
+                return;
+            };
+            to_cache.for_each(|p| {
+                let Ok(rp) = r.join(p.to_str().unwrap_or_default()) else {
+                    eprint!(
+                        "skipping url cache entry for file {} due to join failure",
+                        p.display()
+                    );
+                    return;
+                };
+                let from_list_holder = &to_cache;
+                if let Some(id) = from_list_holder.get_id(p) {
+                    let _ = cache_write.insert(id, rp).is_none();
+                }
+            });
+        });
+
         /*if let Some(objtree) = Arc::get_mut(&mut self.objtree) {
             objtree.drop_code();
         }*/
-
         // Print the total time.
         print_thread_total();
-
         Ok(())
     }
 
@@ -902,7 +935,11 @@ impl Engine {
     {
         // local variables
         for (span, annotation) in iter.clone() {
-            if let Annotation::LocalVarScope { var: var_type, ident: name } = annotation {
+            if let Annotation::LocalVarScope {
+                var: var_type,
+                ident: name,
+            } = annotation
+            {
                 if name == var_name {
                     return UnscopedVar::Local {
                         loc: span.start,
@@ -1507,14 +1544,11 @@ impl Engine {
             .collect();
 
         Ok(QueryAnnotationTreeResult {
-            outputAnnotations: Some(anno_at)
+            outputAnnotations: Some(anno_at),
         })
     }
 
-    fn QueryAnnotationRange(
-        &mut self,
-        params: P<QueryAnnotationRange>,
-    ) -> R<QueryAnnotationRange> {
+    fn QueryAnnotationRange(&mut self, params: P<QueryAnnotationRange>) -> R<QueryAnnotationRange> {
         let url = params.text_document.uri;
         let range = params.range;
 
@@ -1540,14 +1574,13 @@ impl Engine {
         let anno_at: Vec<AnnotationTuple<lsp_types::Location>> = tree
             .get_range(start..end)
             .map(|(range, annotation)| AnnotationTuple {
-                range:
-                    lsp_types::Location {
-                        uri: url.clone(),
-                        range: lsp_types::Range {
-                            start: to_lsp_pos(range.start),
-                            end: to_lsp_pos(range.end),
-                        },
+                range: lsp_types::Location {
+                    uri: url.clone(),
+                    range: lsp_types::Range {
+                        start: to_lsp_pos(range.start),
+                        end: to_lsp_pos(range.end),
                     },
+                },
 
                 annotation: annotation.clone(),
             })
@@ -1800,11 +1833,17 @@ impl Engine {
                     let next = ty.or_else(|| Some(self.objtree.root()));
                     results.append(&mut self.construct_proc_hover(proc_name, next, false)?);
                 },
-                Annotation::ScopedCall { scope: priors, ident: proc_name } if symbol_id.is_some() => {
+                Annotation::ScopedCall {
+                    scope: priors,
+                    ident: proc_name,
+                } if symbol_id.is_some() => {
                     let next = self.find_scoped_type(&iter, priors);
                     results.append(&mut self.construct_proc_hover(proc_name, next, true)?);
                 },
-                Annotation::ScopedVar { scope: priors, ident: var_name } if symbol_id.is_some() => {
+                Annotation::ScopedVar {
+                    scope: priors,
+                    ident: var_name,
+                } if symbol_id.is_some() => {
                     let next = self.find_scoped_type(&iter, priors);
                     results.append(&mut self.construct_var_hover(var_name, next, true)?);
                 },
@@ -2151,7 +2190,7 @@ impl Engine {
 
         if_annotation! { &Annotation::ProcArguments { scope: ref priors, ident: ref proc_name, arity: mut idx } in iter; {
             // take the specific argument we're working on
-            if_annotation! { Annotation::ProcArgument { index: i } in iter; {
+            if_annotation! { Annotation::ProcArgument {ident: proc_name, index: i } in iter; {
                 idx = *i;
             }}
 
@@ -2491,7 +2530,7 @@ impl Engine {
         if let Some(_recurse) = params.recursive {
             Ok(self.objtree_recurse(ty))
         } else {
-        Ok(self.objtree_with_placeholders(ty))
+            Ok(self.objtree_with_placeholders(ty))
         }
     }
 }

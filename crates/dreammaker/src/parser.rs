@@ -2791,7 +2791,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         let result = self.separated(Punctuation::Comma, Punctuation::RParen, Some(()), |this| {
             let arg_start = this.location;
             let result = this.expression();
-            this.annotate(arg_start, || Annotation::ProcArgument { index: arguments.len() });
+            this.annotate(arg_start, || Annotation::ProcArgument { ident: proc.clone(), index: arguments.len() });
             match result {
                 Ok(Some(expr)) => {
                     arguments.push(expr);
