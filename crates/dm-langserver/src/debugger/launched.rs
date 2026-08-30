@@ -231,7 +231,7 @@ mod raw {
     }
 
     pub unsafe fn kill(handle: Handle) -> bool {
-        extern "system" {
+        unsafe extern "system" {
             fn TerminateProcess(
                 hProcess: std::os::windows::raw::HANDLE,
                 uExitCode: std::os::raw::c_uint,
