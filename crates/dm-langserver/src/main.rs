@@ -420,7 +420,7 @@ impl Engine {
         if self.client_caps.object_tree_2 {
             issue_notification::<extras::ObjectTree2>(extras::ObjectTree2Params {});
         } else if self.client_caps.object_tree {
-            let root = self.objtree_recurse(self.objtree.root());
+            let root = self.objtree_recurse(self.objtree.root(), &ObjtreeQueryOptions::default());
             // offload serialization costs to another thread
             std::thread::spawn(move || {
                 let start = std::time::Instant::now();
@@ -451,7 +451,12 @@ impl Engine {
         }
     }
 
-    fn objtree_with_vars_and_procs(&self, ty: TypeRef) -> extras::ObjectTreeType {
+    fn objtree_with_vars_and_procs(
+        &self,
+        ty: TypeRef,
+        opts: &ObjtreeQueryOptions,
+    ) -> extras::ObjectTreeType {
+        let include_ast = opts.include_ast;
         let mut entry: extras::ObjectTreeType = self.objtree_stub(ty);
 
         let mut var_vec: Vec<extras::ObjectTreeVar> = Vec::with_capacity(ty.vars.len());
@@ -477,6 +482,19 @@ impl Engine {
                     )
                     .ok(),
                 is_declaration,
+                expression: include_ast
+                    .then(|| var.value.expression.as_ref())
+                    .flatten()
+                    .and_then(|e| serde_json::to_value(e).ok()),
+                constant: include_ast
+                    .then(|| var.value.constant.as_ref())
+                    .flatten()
+                    .and_then(|c| serde_json::to_value(c).ok()),
+                annotations: opts
+                    .annotations
+                    .as_ref()
+                    .and_then(|sources| var_annotations(sources, name, var.value.location))
+                    .and_then(|a| serde_json::to_value(a).ok()),
             });
         }
         var_vec.sort_by(|a, b| a.name.cmp(&b.name));
@@ -486,7 +504,7 @@ impl Engine {
         // procs
         for (name, proc) in ty.procs.iter() {
             let mut is_verb = proc.declaration.as_ref().map(|d| d.kind.is_verb());
-            for value in proc.value.iter() {
+            for (idx, value) in proc.value.iter().enumerate() {
                 proc_vec.push(extras::ObjectTreeProc {
                     name: name.to_string(),
                     kind: if ty.is_root() {
@@ -500,6 +518,18 @@ impl Engine {
                         .convert_location(value.location, &value.docs, &[&ty.path, "/proc/", name])
                         .ok(),
                     is_verb,
+                    parameters: include_ast
+                        .then(|| serde_json::to_value(&value.parameters).ok())
+                        .flatten(),
+                    code: include_ast
+                        .then(|| value.code.as_ref())
+                        .flatten()
+                        .and_then(|c| serde_json::to_value(c).ok()),
+                    annotations: opts
+                        .annotations
+                        .as_ref()
+                        .and_then(|sources| proc_annotations(sources, name, idx, value))
+                        .and_then(|a| serde_json::to_value(a).ok()),
                 });
                 is_verb = None;
             }
@@ -510,13 +540,13 @@ impl Engine {
         entry
     }
 
-    fn objtree_recurse(&self, ty: TypeRef) -> extras::ObjectTreeType {
-        let mut entry = self.objtree_with_vars_and_procs(ty);
+    fn objtree_recurse(&self, ty: TypeRef, opts: &ObjtreeQueryOptions) -> extras::ObjectTreeType {
+        let mut entry = self.objtree_with_vars_and_procs(ty, opts);
 
         // child types
         let mut type_vec: Vec<extras::ObjectTreeType> = Vec::with_capacity(ty.len_children());
         for child in ty.children() {
-            type_vec.push(self.objtree_recurse(child));
+            type_vec.push(self.objtree_recurse(child, opts));
         }
         type_vec.sort_by(|a, b| a.name.cmp(&b.name));
         entry.children = Some(type_vec);
@@ -524,8 +554,12 @@ impl Engine {
         entry
     }
 
-    fn objtree_with_placeholders(&self, ty: TypeRef) -> extras::ObjectTreeType {
-        let mut entry = self.objtree_with_vars_and_procs(ty);
+    fn objtree_with_placeholders(
+        &self,
+        ty: TypeRef,
+        opts: &ObjtreeQueryOptions,
+    ) -> extras::ObjectTreeType {
+        let mut entry = self.objtree_with_vars_and_procs(ty, opts);
 
         // child types
         let mut type_vec: Vec<extras::ObjectTreeType> = Vec::with_capacity(ty.len_children());
@@ -1402,6 +1436,134 @@ macro_rules! handle_method_call_table {
             }
         }
     }
+}
+
+// ----------------------------------------------------------------------------
+// Object tree query helpers
+
+/// Per-query options for building `ObjectTreeType` responses.
+#[derive(Default)]
+struct ObjtreeQueryOptions {
+    include_ast: bool,
+    /// Annotation trees keyed by the object tree's `FileId`, present when the
+    /// query asked for annotations.
+    annotations: Option<HashMap<FileId, AnnotationSource>>,
+}
+
+/// An annotation tree for one file, as produced by `Engine::get_annotations`.
+struct AnnotationSource {
+    url: Url,
+    /// The `FileId` the annotation pass assigned to this file. It can differ
+    /// from the object tree's `FileId` for the same file.
+    file: FileId,
+    tree: Rc<AnnotationTree>,
+}
+
+/// Collect the files that a query's vars and procs were defined in.
+fn collect_objtree_files(ty: TypeRef, recursive: bool, out: &mut HashSet<FileId>) {
+    for var in ty.vars.values() {
+        if !var.value.location.is_builtins() {
+            out.insert(var.value.location.file);
+        }
+    }
+    for proc in ty.procs.values() {
+        for value in proc.value.iter() {
+            if !value.location.is_builtins() {
+                out.insert(value.location.file);
+            }
+        }
+    }
+    if recursive {
+        for child in ty.children() {
+            collect_objtree_files(child, recursive, out);
+        }
+    }
+}
+
+/// Look up the annotation source for `loc` and translate `loc` into that
+/// source's `FileId`.
+fn annotation_source(
+    sources: &HashMap<FileId, AnnotationSource>,
+    loc: dm::Location,
+) -> Option<(&AnnotationSource, dm::Location)> {
+    if loc.is_builtins() {
+        return None;
+    }
+    let source = sources.get(&loc.file)?;
+    Some((source, dm::Location { file: source.file, ..loc }))
+}
+
+/// Every annotation whose range lies entirely within the inclusive `span`,
+/// outermost first at each start position.
+fn annotations_within(source: &AnnotationSource, span: Span) -> Vec<AnnotationTuple> {
+    let to_lsp_pos = |loc: dm::Location| lsp_types::Position {
+        line: loc.line.saturating_sub(1),
+        character: loc.column.saturating_sub(1) as u32,
+    };
+    // The tree yields every overlapping annotation; keep the contained ones.
+    let mut found: Vec<_> = source
+        .tree
+        .get_range_raw(span.clone())
+        .filter(|(r, _)| r.start >= span.start && r.end <= span.end)
+        .collect();
+    found.sort_by_key(|(r, _)| (r.start, std::cmp::Reverse(r.end)));
+    found
+        .into_iter()
+        .map(|(r, annotation)| AnnotationTuple {
+            range: lsp_types::Location {
+                uri: source.url.clone(),
+                range: lsp_types::Range {
+                    start: to_lsp_pos(r.start),
+                    end: to_lsp_pos(r.end),
+                },
+            },
+            annotation: annotation.clone(),
+        })
+        .collect()
+}
+
+/// Annotations for a var: everything within the `Variable` annotation that
+/// covers the var's definition.
+fn var_annotations(
+    sources: &HashMap<FileId, AnnotationSource>,
+    name: &str,
+    loc: dm::Location,
+) -> Option<Vec<AnnotationTuple>> {
+    let (source, loc) = annotation_source(sources, loc)?;
+    let (range, _) = source.tree.get_location(loc).find(|(_, a)| {
+        matches!(a, Annotation::Variable { idents } if idents.last().is_some_and(|i| i.as_str() == name))
+    })?;
+    Some(annotations_within(source, range))
+}
+
+/// Annotations for one definition of a proc: everything from the start of its
+/// `ProcHeader` annotation to the end of its `ProcBody` annotation.
+fn proc_annotations(
+    sources: &HashMap<FileId, AnnotationSource>,
+    name: &str,
+    idx: usize,
+    value: &dm::objtree::ProcValue,
+) -> Option<Vec<AnnotationTuple>> {
+    let (source, loc) = annotation_source(sources, value.location)?;
+    let (header, _) = source.tree.get_location(loc).find(|(_, a)| {
+        matches!(a, Annotation::ProcHeader { idents, arity }
+            if *arity == idx && idents.last().is_some_and(|i| i.as_str() == name))
+    })?;
+    let is_this_proc = |a: &Annotation| {
+        matches!(a, Annotation::ProcBody { idents, arity }
+            if *arity == idx && idents.last().is_some_and(|i| i.as_str() == name))
+    };
+    // Use the annotation pass's `ProcBody` range, not `ProcValue::body_range`:
+    // when a proc ends its file, `body_range.end` lands in the including file.
+    let end = value
+        .body_range
+        .as_ref()
+        .and_then(|body| {
+            let start = dm::Location { file: source.file, ..body.start };
+            source.tree.get_location(start).find(|(_, a)| is_this_proc(a))
+        })
+        .map_or(header.end, |(body, _)| body.end);
+    Some(annotations_within(source, interval_tree::range(header.start, end)))
 }
 
 #[allow(non_snake_case)]
@@ -2523,14 +2685,44 @@ impl Engine {
 
     // ------------------------------------------------------------------------
     fn QueryObjectTree(&mut self, params: P<QueryObjectTree>) -> R<QueryObjectTree> {
-        let ty = self
-            .objtree
+        // Hold our own handle on the tree: `get_annotations` needs `&mut self`
+        // and, in single-file mode, may replace `self.objtree`.
+        let objtree = self.objtree.clone();
+        let ty = objtree
             .find(&params.path)
             .ok_or_else(|| invalid_request(format!("Unknown type path {:?}", params.path)))?;
-        if let Some(_recurse) = params.recursive {
-            Ok(self.objtree_recurse(ty))
+        let recursive = params.recursive.unwrap_or(false);
+
+        let mut opts = ObjtreeQueryOptions {
+            include_ast: params.include_ast.unwrap_or(false),
+            annotations: None,
+        };
+        if params.include_annotations.unwrap_or(false) {
+            let mut files = HashSet::new();
+            collect_objtree_files(ty, recursive, &mut files);
+            let mut sources = HashMap::with_capacity(files.len());
+            for file in files {
+                let url = match self.file_url(file) {
+                    Ok(url) => url,
+                    Err(e) => {
+                        eprintln!("objtree annotations: no url for {file:?}: {}", e.message);
+                        continue;
+                    },
+                };
+                match self.get_annotations(&url) {
+                    Ok((_, annotation_file, tree)) => {
+                        sources.insert(file, AnnotationSource { url, file: annotation_file, tree });
+                    },
+                    Err(e) => eprintln!("objtree annotations: {url}: {}", e.message),
+                }
+            }
+            opts.annotations = Some(sources);
+        }
+
+        if recursive {
+            Ok(self.objtree_recurse(ty, &opts))
         } else {
-            Ok(self.objtree_with_placeholders(ty))
+            Ok(self.objtree_with_placeholders(ty, &opts))
         }
     }
 }

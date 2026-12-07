@@ -25,7 +25,7 @@ pub type SwitchCases = [(Spanned<Vec<Case>>, Block)];
 // Simple enums
 
 /// The unary operators, both prefix and postfix.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, GetSize)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug, GetSize, Serialize)]
 pub enum UnaryOp {
     Neg,
     Not,
@@ -113,7 +113,7 @@ impl fmt::Display for PathOp {
 }
 
 /// The binary operators.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, GetSize)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug, GetSize, Serialize)]
 pub enum BinaryOp {
     Add,
     Sub,
@@ -176,7 +176,7 @@ impl fmt::Display for BinaryOp {
 }
 
 /// The assignment operators, including augmented assignment.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, GetSize)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug, GetSize, Serialize)]
 pub enum AssignOp {
     Assign,
     AddAssign,
@@ -264,7 +264,7 @@ pub enum TernaryOp {
 }
 
 /// The possible kinds of access operators for lists
-#[derive(Debug, Copy, Clone, Eq, PartialEq, GetSize)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, GetSize, Serialize)]
 pub enum ListAccessKind {
     /// `[]`
     Normal,
@@ -273,7 +273,7 @@ pub enum ListAccessKind {
 }
 
 /// The possible kinds of index operators, for both fields and methods.
-#[derive(Debug, Copy, Clone, Eq, PartialEq, GetSize)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, GetSize, Serialize)]
 pub enum PropertyAccessKind {
     /// `a.b`
     Dot,
@@ -450,7 +450,7 @@ impl fmt::Display for ProcFlags {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, GetSize)]
+#[derive(Debug, Clone, Copy, PartialEq, GetSize, Serialize)]
 pub enum SettingMode {
     /// As in `set name = "Use"`.
     Assign,
@@ -915,7 +915,7 @@ impl GetSize for Ident {
 }
 
 /// An AST element with an additional location attached.
-#[derive(Copy, Clone, Eq, Debug, GetSize)]
+#[derive(Copy, Clone, Eq, Debug, GetSize, Serialize)]
 pub struct Spanned<T> {
     // TODO: add a Span type and use it here
     pub location: Location,
@@ -979,7 +979,7 @@ impl<'a> fmt::Display for FormatTypePath<'a> {
 // Terms and Expressions
 
 /// A typepath optionally followed by a set of variables.
-#[derive(Clone, PartialEq, Debug, GetSize)]
+#[derive(Clone, PartialEq, Debug, GetSize, Serialize)]
 pub struct Prefab {
     pub path: TypePath,
     pub vars: Box<[(Ident, Expression)]>,
@@ -1017,7 +1017,7 @@ where
 }
 
 /// The structure of an expression, a tree of terms and operators.
-#[derive(Clone, PartialEq, Debug, GetSize)]
+#[derive(Clone, PartialEq, Debug, GetSize, Serialize)]
 pub enum Expression {
     /// An expression containing a term directly. The term is evaluated first,
     /// then its follows, then its unary operators in reverse order.
@@ -1180,7 +1180,7 @@ impl From<Term> for Expression {
 
 /// The structure of a term, the basic building block of the AST.
 #[allow(non_camel_case_types)]
-#[derive(Clone, PartialEq, Debug, GetSize)]
+#[derive(Clone, PartialEq, Debug, GetSize, Serialize)]
 pub enum Term {
     // Terms with no recursive contents ---------------------------------------
     /// The literal `null`.
@@ -1370,14 +1370,14 @@ impl From<Expression> for Term {
     }
 }
 
-#[derive(Clone, PartialEq, Debug, GetSize)]
+#[derive(Clone, PartialEq, Debug, GetSize, Serialize)]
 pub struct MiniExpr {
     pub ident: Ident,
     pub fields: Box<[Field]>,
 }
 
 /// An expression part which is applied to a term or another follow.
-#[derive(Debug, Clone, PartialEq, GetSize)]
+#[derive(Debug, Clone, PartialEq, GetSize, Serialize)]
 pub enum Follow {
     /// Index the value by an expression.
     Index(ListAccessKind, Box<Expression>),
@@ -1411,7 +1411,7 @@ impl Follow {
 }
 
 /// Like a `Follow` but only supports field accesses.
-#[derive(Debug, Clone, PartialEq, GetSize)]
+#[derive(Debug, Clone, PartialEq, GetSize, Serialize)]
 pub struct Field {
     pub kind: PropertyAccessKind,
     pub ident: Ident,
@@ -1424,7 +1424,7 @@ impl From<Field> for Follow {
 }
 
 /// A parameter declaration in the header of a proc.
-#[derive(Debug, Clone, PartialEq, Default, GetSize)]
+#[derive(Debug, Clone, PartialEq, Default, GetSize, Serialize)]
 pub struct Parameter {
     pub var_type: VarType,
     pub name: Ident,
@@ -1564,7 +1564,7 @@ impl VarSuffix {
 pub type Block = Box<[Spanned<Statement>]>;
 
 /// A statement in a proc body.
-#[derive(Debug, Clone, PartialEq, GetSize)]
+#[derive(Debug, Clone, PartialEq, GetSize, Serialize)]
 pub enum Statement {
     Expr(Expression),
     Return(Option<Expression>),
@@ -1625,20 +1625,20 @@ pub enum Statement {
     Crash(Option<Expression>),
 }
 
-#[derive(Debug, Clone, PartialEq, GetSize)]
+#[derive(Debug, Clone, PartialEq, GetSize, Serialize)]
 pub struct VarStatement {
     pub var_type: VarType,
     pub name: Ident,
     pub value: Option<Expression>,
 }
 
-#[derive(Debug, Clone, PartialEq, GetSize)]
+#[derive(Debug, Clone, PartialEq, GetSize, Serialize)]
 pub enum Case {
     Exact(Expression),
     Range(Expression, Expression),
 }
 
-#[derive(Debug, Clone, PartialEq, GetSize)]
+#[derive(Debug, Clone, PartialEq, GetSize, Serialize)]
 pub struct ForListStatement {
     pub var_type: Option<VarType>,
     pub name: Ident,
@@ -1649,7 +1649,7 @@ pub struct ForListStatement {
     pub block: Block,
 }
 
-#[derive(Debug, Clone, PartialEq, GetSize)]
+#[derive(Debug, Clone, PartialEq, GetSize, Serialize)]
 pub struct ForKeyValueStatement {
     pub var_type: Option<VarType>,
     pub key: Ident,
@@ -1660,7 +1660,7 @@ pub struct ForKeyValueStatement {
     pub block: Block,
 }
 
-#[derive(Debug, Clone, PartialEq, GetSize)]
+#[derive(Debug, Clone, PartialEq, GetSize, Serialize)]
 pub struct ForRangeStatement {
     pub var_type: Option<VarType>,
     pub name: Ident,

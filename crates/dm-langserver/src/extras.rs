@@ -59,6 +59,19 @@ pub struct ObjectTreeVar {
     pub kind: SymbolKind,
     pub location: Option<lsp_types::Location>,
     pub is_declaration: bool,
+    /// Serialized `ast::Expression` as written in the source. Only present
+    /// when the query set `include_ast`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<serde_json::Value>,
+    /// Serialized `constants::Constant` the expression evaluated to, if it
+    /// was evaluated. Only present when the query set `include_ast`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constant: Option<serde_json::Value>,
+    /// Annotations lying entirely within this var's definition. Only present
+    /// when the query set `include_annotations`.
+    /// Held as serialized `Vec<AnnotationTuple>`: `Annotation` is not `Send`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<serde_json::Value>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ObjectTreeProc {
@@ -66,6 +79,19 @@ pub struct ObjectTreeProc {
     pub kind: SymbolKind,
     pub location: Option<lsp_types::Location>,
     pub is_verb: Option<bool>,
+    /// Serialized `[ast::Parameter]`. Only present when the query set
+    /// `include_ast`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<serde_json::Value>,
+    /// Serialized `ast::Block` of the proc body. Only present when the query
+    /// set `include_ast` and the proc has code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<serde_json::Value>,
+    /// Annotations lying entirely within this proc's header and body. Only
+    /// present when the query set `include_annotations`.
+    /// Held as serialized `Vec<AnnotationTuple>`: `Annotation` is not `Send`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<serde_json::Value>,
 }
 
 // ----------------------------------------------------------------------------
@@ -88,6 +114,11 @@ impl Request for QueryObjectTree {
 pub struct QueryObjectTreeParams {
     pub path: String,
     pub recursive: Option<bool>,
+    /// Include serialized ASTs: var expressions/constants and proc
+    /// parameters/code.
+    pub include_ast: Option<bool>,
+    /// Include the parser annotations within each var and proc.
+    pub include_annotations: Option<bool>,
 }
 pub type QueryObjectTreeResult = ObjectTreeType;
 

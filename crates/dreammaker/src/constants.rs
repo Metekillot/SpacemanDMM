@@ -10,6 +10,7 @@ use color_space::{Hsl, Hsv, Lch, Rgb};
 use foldhash::fast::RandomState;
 use indexmap::IndexMap;
 use ordered_float::OrderedFloat;
+use serde::Serialize;
 
 use crate::heap_size_of_index_map;
 
@@ -23,11 +24,21 @@ pub type Arguments = [(Constant, Option<Constant>)];
 /// An absolute typepath and optional variables.
 ///
 /// The path may involve `/proc` or `/verb` references.
-#[derive(Clone, Debug, GetSize)]
+#[derive(Clone, Debug, GetSize, Serialize)]
 pub struct Pop {
     pub path: TreePath,
     #[get_size(size_fn = heap_size_of_index_map)]
+    #[serde(serialize_with = "serialize_pop_vars")]
     pub vars: IndexMap<Ident, Constant, RandomState>,
+}
+
+/// `indexmap` is built without its `serde` feature, so serialize the vars as
+/// an ordered JSON object by hand.
+fn serialize_pop_vars<S: serde::Serializer>(
+    vars: &IndexMap<Ident, Constant, RandomState>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(vars.iter())
 }
 
 impl Pop {
@@ -79,7 +90,7 @@ impl fmt::Display for Pop {
 ///
 /// This is intended to represent the degree to which constants are evaluated
 /// before being displayed in DreamMaker.
-#[derive(Debug, Clone, GetSize)]
+#[derive(Debug, Clone, GetSize, Serialize)]
 pub enum Constant {
     /// The literal `null`.
     Null(Option<TreePath>),
@@ -158,7 +169,7 @@ impl std::cmp::PartialEq for Constant {
 impl std::cmp::Eq for Constant {}
 
 /// The constant functions which are represented as-is.
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, GetSize)]
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, GetSize, Serialize)]
 pub enum ConstFn {
     /// The `icon()` type constructor.
     Icon,
