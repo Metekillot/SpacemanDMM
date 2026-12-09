@@ -12,6 +12,8 @@ pub struct IndentProcessor<'ctx, I> {
     inner: I,
 
     last_input_loc: Location,
+    /// Exclusive end of the token at `last_input_loc`.
+    last_input_end: Location,
     eol_location: Option<Location>,
     output: VecDeque<LocatedToken>,
 
@@ -35,6 +37,7 @@ where
             context,
             inner: inner.into_iter(),
             last_input_loc: Location::default(),
+            last_input_end: Location::default(),
             eol_location: None,
             output: VecDeque::new(),
             current: None,
@@ -49,8 +52,19 @@ where
         self.inner.next()
     }
 
+    /// Pass through the input token at `last_input_loc`.
     #[inline]
     fn push(&mut self, tok: Token) {
+        self.output.push_back(LocatedToken::with_end(
+            self.last_input_loc,
+            self.last_input_end,
+            tok,
+        ));
+    }
+
+    /// Insert a zero-width token that has no source text.
+    #[inline]
+    fn push_synthetic(&mut self, tok: Token) {
         self.output
             .push_back(LocatedToken::new(self.last_input_loc, tok));
     }
@@ -214,14 +228,15 @@ where
 
             if let Some(tok) = self.inner_next() {
                 self.last_input_loc = tok.location;
+                self.last_input_end = tok.end;
                 self.real_next(tok.token);
             } else if self.eof_yielded {
                 return None;
             } else {
-                self.push(Token::Punct(Punctuation::Semicolon));
+                self.push_synthetic(Token::Punct(Punctuation::Semicolon));
                 if let Some((_, indents)) = self.current {
                     for _ in 0..indents {
-                        self.push(Token::Punct(Punctuation::RBrace));
+                        self.push_synthetic(Token::Punct(Punctuation::RBrace));
                     }
                 }
                 self.current = None;

@@ -32,11 +32,22 @@ pub enum Annotation {
     Variable {
         idents: Vec<Ident>,
     },
+    /// The exact source text of the value assigned in a var definition or
+    /// override, without any `as`/`in` input specifier.
+    VariableValue {
+        idents: Vec<Ident>,
+    },
     ProcHeader {
         idents: Vec<Ident>,
         arity: usize,
     },
     ProcBody {
+        idents: Vec<Ident>,
+        arity: usize,
+    },
+    /// The exact source text of one proc definition: its header and body,
+    /// including the braces of a brace-delimited body.
+    ProcDefinition {
         idents: Vec<Ident>,
         arity: usize,
     },

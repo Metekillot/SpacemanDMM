@@ -485,16 +485,20 @@ impl Engine {
                 expression: include_ast
                     .then(|| var.value.expression.as_ref())
                     .flatten()
-                    .and_then(|e| serde_json::to_value(e).ok()),
+                    .map(|e| self.to_lsp_json(&opts.uris, e)),
                 constant: include_ast
                     .then(|| var.value.constant.as_ref())
                     .flatten()
                     .and_then(|c| serde_json::to_value(c).ok()),
                 annotations: opts
-                    .annotations
-                    .as_ref()
-                    .and_then(|sources| var_annotations(sources, name, var.value.location))
+                    .sources_if(opts.include_annotations)
+                    .and_then(|sources| {
+                        var_annotations(self, &opts.uris, sources, name, var.value.location)
+                    })
                     .and_then(|a| serde_json::to_value(a).ok()),
+                source: opts
+                    .sources_if(opts.include_source)
+                    .and_then(|sources| var_source(sources, name, var.value.location)),
             });
         }
         var_vec.sort_by(|a, b| a.name.cmp(&b.name));
@@ -519,17 +523,20 @@ impl Engine {
                         .ok(),
                     is_verb,
                     parameters: include_ast
-                        .then(|| serde_json::to_value(&value.parameters).ok())
-                        .flatten(),
+                        .then(|| self.to_lsp_json(&opts.uris, &value.parameters)),
                     code: include_ast
                         .then(|| value.code.as_ref())
                         .flatten()
-                        .and_then(|c| serde_json::to_value(c).ok()),
+                        .map(|c| self.to_lsp_json(&opts.uris, c)),
                     annotations: opts
-                        .annotations
-                        .as_ref()
-                        .and_then(|sources| proc_annotations(sources, name, idx, value))
+                        .sources_if(opts.include_annotations)
+                        .and_then(|sources| {
+                            proc_annotations(self, &opts.uris, sources, name, idx, value)
+                        })
                         .and_then(|a| serde_json::to_value(a).ok()),
+                    source: opts
+                        .sources_if(opts.include_source)
+                        .and_then(|sources| proc_source(sources, name, idx, value)),
                 });
                 is_verb = None;
             }
@@ -1444,10 +1451,20 @@ macro_rules! handle_method_call_table {
 /// Per-query options for building `ObjectTreeType` responses.
 #[derive(Default)]
 struct ObjtreeQueryOptions {
+    /// URIs already resolved for this query.
+    uris: UriMemo,
     include_ast: bool,
+    include_annotations: bool,
+    include_source: bool,
     /// Annotation trees keyed by the object tree's `FileId`, present when the
-    /// query asked for annotations.
-    annotations: Option<HashMap<FileId, AnnotationSource>>,
+    /// query asked for annotations or source.
+    sources: Option<HashMap<FileId, AnnotationSource>>,
+}
+
+impl ObjtreeQueryOptions {
+    fn sources_if(&self, wanted: bool) -> Option<&HashMap<FileId, AnnotationSource>> {
+        self.sources.as_ref().filter(|_| wanted)
+    }
 }
 
 /// An annotation tree for one file, as produced by `Engine::get_annotations`.
@@ -1457,6 +1474,44 @@ struct AnnotationSource {
     /// from the object tree's `FileId` for the same file.
     file: FileId,
     tree: Rc<AnnotationTree>,
+    /// The text the annotation pass parsed, present when the query asked for
+    /// source.
+    text: Option<SourceText>,
+}
+
+/// A file's contents, indexed by line for slicing by `dm::Location`.
+struct SourceText {
+    bytes: Vec<u8>,
+    /// Byte offset of the start of each line; line `n` (1-based) is `[n - 1]`.
+    line_starts: Vec<usize>,
+}
+
+impl SourceText {
+    fn new(bytes: Vec<u8>) -> SourceText {
+        let line_starts = std::iter::once(0)
+            .chain(bytes.iter().enumerate().filter(|&(_, &b)| b == b'\n').map(|(i, _)| i + 1))
+            .collect();
+        SourceText { bytes, line_starts }
+    }
+
+    /// Byte offset of a 1-based location. Columns count bytes, as the lexer
+    /// does; column 0 is the newline ending the previous line.
+    fn offset(&self, loc: dm::Location) -> Option<usize> {
+        let line_start = *self.line_starts.get((loc.line as usize).checked_sub(1)?)?;
+        (line_start + loc.column as usize).checked_sub(1)
+    }
+
+    /// The text of an annotation range, stored inclusive.
+    fn slice(&self, range: &Span) -> Option<String> {
+        let start = self.offset(range.start)?;
+        let end = self.offset(range.end)? + 1;
+        let bytes = self.bytes.get(start..end.max(start))?;
+        Some(match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_owned(),
+            // DM source may be Latin-1, as the lexer accepts.
+            Err(_) => bytes.iter().map(|&b| b as char).collect(),
+        })
+    }
 }
 
 /// Collect the files that a query's vars and procs were defined in.
@@ -1495,11 +1550,12 @@ fn annotation_source(
 
 /// Every annotation whose range lies entirely within the inclusive `span`,
 /// outermost first at each start position.
-fn annotations_within(source: &AnnotationSource, span: Span) -> Vec<AnnotationTuple> {
-    let to_lsp_pos = |loc: dm::Location| lsp_types::Position {
-        line: loc.line.saturating_sub(1),
-        character: loc.column.saturating_sub(1) as u32,
-    };
+fn annotations_within(
+    engine: &Engine,
+    uris: &UriMemo,
+    source: &AnnotationSource,
+    span: Span,
+) -> Vec<AnnotationTuple> {
     // The tree yields every overlapping annotation; keep the contained ones.
     let mut found: Vec<_> = source
         .tree
@@ -1512,12 +1568,9 @@ fn annotations_within(source: &AnnotationSource, span: Span) -> Vec<AnnotationTu
         .map(|(r, annotation)| AnnotationTuple {
             range: lsp_types::Location {
                 uri: source.url.clone(),
-                range: lsp_types::Range {
-                    start: to_lsp_pos(r.start),
-                    end: to_lsp_pos(r.end),
-                },
+                range: annotation_range_to_lsp(&r),
             },
-            annotation: annotation.clone(),
+            annotation: engine.to_lsp_json(uris, annotation),
         })
         .collect()
 }
@@ -1525,20 +1578,62 @@ fn annotations_within(source: &AnnotationSource, span: Span) -> Vec<AnnotationTu
 /// Annotations for a var: everything within the `Variable` annotation that
 /// covers the var's definition.
 fn var_annotations(
+    engine: &Engine,
+    uris: &UriMemo,
     sources: &HashMap<FileId, AnnotationSource>,
     name: &str,
     loc: dm::Location,
 ) -> Option<Vec<AnnotationTuple>> {
+    let (source, range) = var_definition(sources, name, loc)?;
+    Some(annotations_within(engine, uris, source, range))
+}
+
+/// The `Variable` annotation covering a var's definition.
+fn var_definition<'a>(
+    sources: &'a HashMap<FileId, AnnotationSource>,
+    name: &str,
+    loc: dm::Location,
+) -> Option<(&'a AnnotationSource, Span)> {
     let (source, loc) = annotation_source(sources, loc)?;
     let (range, _) = source.tree.get_location(loc).find(|(_, a)| {
         matches!(a, Annotation::Variable { idents } if idents.last().is_some_and(|i| i.as_str() == name))
     })?;
-    Some(annotations_within(source, range))
+    Some((source, range))
+}
+
+/// Source text of the value assigned in a var's definition, as written; `None`
+/// when the definition assigns no value.
+fn var_source(sources: &HashMap<FileId, AnnotationSource>, name: &str, loc: dm::Location) -> Option<String> {
+    let (source, definition) = var_definition(sources, name, loc)?;
+    let (value, _) = source.tree.get_range_raw(definition.clone()).find(|(r, a)| {
+        r.start >= definition.start
+            && r.end <= definition.end
+            && matches!(a, Annotation::VariableValue { idents } if idents.last().is_some_and(|i| i.as_str() == name))
+    })?;
+    source.text.as_ref()?.slice(&value)
+}
+
+/// Source text of one definition of a proc, as written: its
+/// `ProcDefinition` annotation.
+fn proc_source(
+    sources: &HashMap<FileId, AnnotationSource>,
+    name: &str,
+    idx: usize,
+    value: &dm::objtree::ProcValue,
+) -> Option<String> {
+    let (source, loc) = annotation_source(sources, value.location)?;
+    let (range, _) = source.tree.get_location(loc).find(|(_, a)| {
+        matches!(a, Annotation::ProcDefinition { idents, arity }
+            if *arity == idx && idents.last().is_some_and(|i| i.as_str() == name))
+    })?;
+    source.text.as_ref()?.slice(&range)
 }
 
 /// Annotations for one definition of a proc: everything from the start of its
 /// `ProcHeader` annotation to the end of its `ProcBody` annotation.
 fn proc_annotations(
+    engine: &Engine,
+    uris: &UriMemo,
     sources: &HashMap<FileId, AnnotationSource>,
     name: &str,
     idx: usize,
@@ -1553,8 +1648,10 @@ fn proc_annotations(
         matches!(a, Annotation::ProcBody { idents, arity }
             if *arity == idx && idents.last().is_some_and(|i| i.as_str() == name))
     };
-    // Use the annotation pass's `ProcBody` range, not `ProcValue::body_range`:
-    // when a proc ends its file, `body_range.end` lands in the including file.
+    // End at the `ProcBody` annotation rather than at `body_range.end`:
+    // `body_range` is the exact source text of the body, but scope annotations
+    // inside it (`LocalVarScope`) extend to the next token, as `ProcBody` does,
+    // and would otherwise be dropped as not contained.
     let end = value
         .body_range
         .as_ref()
@@ -1563,7 +1660,7 @@ fn proc_annotations(
             source.tree.get_location(start).find(|(_, a)| is_this_proc(a))
         })
         .map_or(header.end, |(body, _)| body.end);
-    Some(annotations_within(source, interval_tree::range(header.start, end)))
+    Some(annotations_within(engine, uris, source, interval_tree::range(header.start, end)))
 }
 
 #[allow(non_snake_case)]
@@ -1681,12 +1778,7 @@ impl Engine {
         let Ok((_, file_id, tree)) = self.get_annotations(&url) else {
             return Err(invalid_request("couldn't retrieve annotations"));
         };
-        let to_lsp_pos = |loc: dm::Location| -> lsp_types::Position {
-            lsp_types::Position {
-                line: loc.line.saturating_sub(1),
-                character: loc.column.saturating_sub(1) as u32,
-            }
-        };
+        let uris = UriMemo::default();
         let anno_at: Vec<AnnotationTuple<lsp_types::Location>> = tree
             .get_location(dm::Location {
                 file: file_id,
@@ -1696,12 +1788,9 @@ impl Engine {
             .map(|(range, annotation)| AnnotationTuple {
                 range: lsp_types::Location {
                     uri: url.clone(),
-                    range: lsp_types::Range {
-                        start: to_lsp_pos(range.start),
-                        end: to_lsp_pos(range.end),
-                    },
+                    range: annotation_range_to_lsp(&range),
                 },
-                annotation: annotation.clone(),
+                annotation: self.to_lsp_json(&uris, annotation),
             })
             .collect();
 
@@ -1717,12 +1806,6 @@ impl Engine {
         let Ok((_, file_id, tree)) = self.get_annotations(&url) else {
             return Err(invalid_request("couldn't retrieve annotations"));
         };
-        let to_lsp_pos = |loc: dm::Location| -> lsp_types::Position {
-            lsp_types::Position {
-                line: loc.line.saturating_sub(1),
-                character: loc.column.saturating_sub(1) as u32,
-            }
-        };
         let start = dm::Location {
             file: file_id,
             line: range.start.line + 1,
@@ -1733,18 +1816,16 @@ impl Engine {
             line: range.end.line + 1,
             column: range.end.character as u16 + 1,
         };
+        let uris = UriMemo::default();
         let anno_at: Vec<AnnotationTuple<lsp_types::Location>> = tree
             .get_range(start..end)
             .map(|(range, annotation)| AnnotationTuple {
                 range: lsp_types::Location {
                     uri: url.clone(),
-                    range: lsp_types::Range {
-                        start: to_lsp_pos(range.start),
-                        end: to_lsp_pos(range.end),
-                    },
+                    range: annotation_range_to_lsp(&range),
                 },
 
-                annotation: annotation.clone(),
+                annotation: self.to_lsp_json(&uris, annotation),
             })
             .collect();
 
@@ -2694,10 +2775,13 @@ impl Engine {
         let recursive = params.recursive.unwrap_or(false);
 
         let mut opts = ObjtreeQueryOptions {
+            uris: UriMemo::default(),
             include_ast: params.include_ast.unwrap_or(false),
-            annotations: None,
+            include_annotations: params.include_annotations.unwrap_or(false),
+            include_source: params.include_source.unwrap_or(false),
+            sources: None,
         };
-        if params.include_annotations.unwrap_or(false) {
+        if opts.include_annotations || opts.include_source {
             let mut files = HashSet::new();
             collect_objtree_files(ty, recursive, &mut files);
             let mut sources = HashMap::with_capacity(files.len());
@@ -2709,14 +2793,31 @@ impl Engine {
                         continue;
                     },
                 };
-                match self.get_annotations(&url) {
-                    Ok((_, annotation_file, tree)) => {
-                        sources.insert(file, AnnotationSource { url, file: annotation_file, tree });
+                let (annotation_file, tree) = match self.get_annotations(&url) {
+                    Ok((_, annotation_file, tree)) => (annotation_file, tree),
+                    Err(e) => {
+                        eprintln!("objtree annotations: {url}: {}", e.message);
+                        continue;
                     },
-                    Err(e) => eprintln!("objtree annotations: {url}: {}", e.message),
-                }
+                };
+                // The same text the annotation pass parsed: the open document,
+                // or the file on disk. Annotation trees are dropped whenever a
+                // document changes, so the two agree.
+                let text = if opts.include_source {
+                    let mut bytes = Vec::new();
+                    match self.docs.read(&url).and_then(|mut r| r.read_to_end(&mut bytes)) {
+                        Ok(_) => Some(SourceText::new(bytes)),
+                        Err(e) => {
+                            eprintln!("objtree source: {url}: {e}");
+                            None
+                        },
+                    }
+                } else {
+                    None
+                };
+                sources.insert(file, AnnotationSource { url, file: annotation_file, tree, text });
             }
-            opts.annotations = Some(sources);
+            opts.sources = Some(sources);
         }
 
         if recursive {
@@ -2930,6 +3031,68 @@ fn location_to_position(loc: dm::Location) -> lsp_types::Position {
     }
 }
 
+/// File URIs resolved during one request, so a large response looks each file
+/// up once rather than once per location.
+#[derive(Default)]
+struct UriMemo(std::cell::RefCell<HashMap<FileId, serde_json::Value>>);
+
+/// Whether `map` is a serialized `dm::Location`: exactly `file`, `line` and
+/// `column`, all integers.
+fn is_serialized_location(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    map.len() == 3
+        && ["file", "line", "column"]
+            .iter()
+            .all(|k| map.get(*k).is_some_and(serde_json::Value::is_u64))
+}
+
+impl Engine {
+    /// Serialize `value` for an LSP client: every `dm::Location` inside it
+    /// (1-based, with a raw `FileId`) becomes an LSP `Location` (URI and a
+    /// 0-based, zero-width range at that position), matching the `location`
+    /// fields `convert_location` produces. Builtins map to the reference docs;
+    /// a file that cannot be resolved has a `null` URI.
+    fn to_lsp_json<T: serde::Serialize + ?Sized>(&self, uris: &UriMemo, value: &T) -> serde_json::Value {
+        let mut json = serde_json::to_value(value).unwrap_or(serde_json::Value::Null);
+        self.rewrite_locations(uris, &mut json);
+        json
+    }
+
+    fn rewrite_locations(&self, uris: &UriMemo, json: &mut serde_json::Value) {
+        match json {
+            serde_json::Value::Object(map) if is_serialized_location(map) => {
+                let Ok(loc) = <dm::Location as serde::Deserialize>::deserialize(&*json) else {
+                    return;
+                };
+                let uri = uris
+                    .0
+                    .borrow_mut()
+                    .entry(loc.file)
+                    .or_insert_with(|| {
+                        if loc.is_builtins() {
+                            serde_json::Value::from("dm://docs/reference.dm")
+                        } else {
+                            self.file_url(loc.file)
+                                .map_or(serde_json::Value::Null, |u| u.to_string().into())
+                        }
+                    })
+                    .clone();
+                *json = serde_json::json!({ "uri": uri, "range": location_to_range(loc) });
+            },
+            serde_json::Value::Object(map) => {
+                for v in map.values_mut() {
+                    self.rewrite_locations(uris, v);
+                }
+            },
+            serde_json::Value::Array(items) => {
+                for v in items {
+                    self.rewrite_locations(uris, v);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
 fn location_to_range(loc: dm::Location) -> lsp_types::Range {
     let pos = location_to_position(loc);
     lsp_types::Range::new(pos, pos)
@@ -2940,6 +3103,15 @@ fn span_to_range(range: std::ops::Range<dm::Location>) -> lsp_types::Range {
         location_to_position(range.start),
         location_to_position(range.end),
     )
+}
+
+/// Convert an annotation range as stored by `AnnotationTree` (inclusive,
+/// `[start, end.pred()]`) to an LSP range (exclusive end). A point annotation
+/// (`x..x`, stored as `[x, x.pred()]`) becomes an empty range at `x`.
+fn annotation_range_to_lsp(range: &interval_tree::RangeInclusive<dm::Location>) -> lsp_types::Range {
+    let mut end = range.end;
+    end.column = end.column.saturating_add(1);
+    span_to_range(range.start..end)
 }
 
 fn issue_notification<T>(params: T::Params)

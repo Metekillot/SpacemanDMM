@@ -415,14 +415,32 @@ impl fmt::Display for FormatFloat {
 /// A token with a location attached.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocatedToken {
+    /// Where the token starts.
     pub location: Location,
+    /// Where the token ends, exclusive. Equal to `location` for tokens that
+    /// do not correspond to source text, such as the braces and semicolons
+    /// inserted by the indent processor.
+    pub end: Location,
     pub token: Token,
 }
 
 impl LocatedToken {
+    /// A zero-width token at `location`.
     #[inline]
     pub fn new(location: Location, token: Token) -> LocatedToken {
-        LocatedToken { location, token }
+        LocatedToken { location, end: location, token }
+    }
+
+    /// A token covering the source text `location..end`.
+    #[inline]
+    pub fn with_end(location: Location, end: Location, token: Token) -> LocatedToken {
+        LocatedToken { location, end, token }
+    }
+
+    /// Whether this token corresponds to source text.
+    #[inline]
+    pub fn has_width(&self) -> bool {
+        self.end != self.location
     }
 }
 
@@ -1192,6 +1210,28 @@ impl<'ctx> Iterator for Lexer<'ctx> {
     type Item = LocatedToken;
 
     fn next(&mut self) -> Option<LocatedToken> {
+        let mut token = self.next_token()?;
+        // `input.location` is the position of the last character read. Every
+        // `put_back` returns the character just read, so if one is held, the
+        // token ends where that character starts; otherwise the last character
+        // read is the token's own, and the token ends one column after it.
+        // (A token ending in a newline thus ends at the start of the next
+        // line.) The synthesized final newline reads nothing and stays
+        // zero-width.
+        let end = if self.next.is_some() {
+            self.input.location
+        } else {
+            self.input.location.add_columns(1)
+        };
+        if end > token.location {
+            token.end = end;
+        }
+        Some(token)
+    }
+}
+
+impl<'ctx> Lexer<'ctx> {
+    fn next_token(&mut self) -> Option<LocatedToken> {
         use self::Punctuation::*;
         use self::Token::*;
         let mut skip_newlines = false;
@@ -1205,10 +1245,10 @@ impl<'ctx> Iterator for Lexer<'ctx> {
                         self.final_newline = true;
                         let mut location = self.location();
                         location.column += 1;
-                        return Some(LocatedToken {
+                        return Some(LocatedToken::new(
                             location,
-                            token: Token::Punct(Punctuation::Newline),
-                        });
+                            Token::Punct(Punctuation::Newline),
+                        ));
                     } else {
                         return None;
                     }

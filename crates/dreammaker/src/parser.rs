@@ -349,6 +349,14 @@ pub struct Parser<'ctx, 'an, 'inp> {
     possible_indentation_error: bool,
     next: Option<Token>,
     location: Location,
+    /// Exclusive end of `next`, and whether it covers any source text.
+    next_end: Location,
+    next_has_width: bool,
+    /// Exclusive end of the last token taken.
+    taken_end: Location,
+    /// Exclusive end of the last token taken that covers source text.
+    /// Tokens inserted by the indent processor do not move it.
+    prev_end: Location,
     expected: Vec<Cow<'static, str>>,
     skipping_location: Option<Location>,
 
@@ -383,6 +391,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             possible_indentation_error: false,
             next: None,
             location: Default::default(),
+            next_end: Default::default(),
+            next_has_width: false,
+            taken_end: Default::default(),
+            prev_end: Default::default(),
             expected: Vec::new(),
             skipping_location: None,
 
@@ -522,16 +534,21 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 Some(LocatedToken {
                     location,
                     token: Token::DocComment(comment),
+                    ..
                 }) => {
                     self.doc_comments_pending.push_back((location, comment));
                 },
-                Some(LocatedToken { location, token }) => {
-                    self.location = location;
-                    self.next = Some(token);
+                Some(t) => {
+                    self.location = t.location;
+                    self.next_end = t.end;
+                    self.next_has_width = t.has_width();
+                    self.next = Some(t.token);
                 },
                 None => {
                     if !self.eof {
                         self.eof = true;
+                        self.next_end = self.location;
+                        self.next_has_width = false;
                         self.next = Some(Token::Eof);
                     } else {
                         panic!("internal parser error: kept parsing after EOF");
@@ -546,6 +563,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         self.peek(); // Always populates self.next, so .take().unwrap() is OK
         self.doc_comments_pending.clear();
         self.expected.clear();
+        self.taken_end = self.next_end;
+        if self.next_has_width {
+            self.prev_end = self.next_end;
+        }
         self.next.take().unwrap()
     }
 
@@ -568,6 +589,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 Some(LocatedToken {
                     location,
                     token: Token::DocComment(comment),
+                    ..
                 }) => {
                     if comment.target == target {
                         self.location = location;
@@ -580,6 +602,8 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 },
                 Some(other) => {
                     self.location = other.location;
+                    self.next_end = other.end;
+                    self.next_has_width = other.has_width();
                     self.next = Some(other.token);
                     return Ok(None);
                 },
@@ -593,8 +617,30 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         self.location
     }
 
+    /// The exclusive end of the source text consumed since `start`: the end
+    /// of the last token taken, or `start` itself if nothing was taken.
+    fn end_since(&self, start: Location) -> Location {
+        if self.prev_end.file == start.file && self.prev_end > start {
+            self.prev_end
+        } else {
+            start
+        }
+    }
+
+    /// Annotate the source text consumed since `start`.
     #[inline]
     fn annotate<F: FnOnce() -> Annotation>(&mut self, start: Location, f: F) {
+        self.peek();
+        let end = self.end_since(start);
+        self.annotate_precise(start..end, f);
+    }
+
+    /// Annotate from `start` up to the start of the next token, including any
+    /// whitespace and comments in between. Used for annotations the language
+    /// server treats as regions containing the cursor (`TreeBlock`,
+    /// `LocalVarScope`, `ProcArgument`) rather than as exact source text.
+    #[inline]
+    fn annotate_to_next<F: FnOnce() -> Annotation>(&mut self, start: Location, f: F) {
         let end = self.updated_location();
         self.annotate_precise(start..end, f);
     }
@@ -957,7 +1003,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 ));
 
                 let node = self.tree.get_path(current).to_owned();
-                self.annotate(start, || {
+                self.annotate_to_next(start, || {
                     Annotation::TreeBlock {
                         idents: reconstruct_path(&node, proc_builder, var_type.as_ref(), ""),
                     }
@@ -970,13 +1016,18 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 handle_relative_type_error!();
                 let location = self.location;
 
+                let value_start = self.updated_location();
                 let expression = require!(self.expression());
+                let value_end = self.end_since(value_start);
                 // TODO: save `in` expression?
                 let (input_type, _) = require!(self.input_specifier());
 
                 // We have to annotate prior to consuming the statement terminator, as we
                 // will otherwise consume following whitespace resulting in a bad annotation range
                 let node = self.tree.get_path(current).to_owned();
+                self.annotate_precise(value_start..value_end, || Annotation::VariableValue {
+                    idents: reconstruct_path(&node, proc_builder, var_type.as_ref(), last_part),
+                });
                 self.annotate(entry_start, || {
                     Annotation::Variable {
                         idents: reconstruct_path(&node, proc_builder, var_type.as_ref(), last_part),
@@ -1238,6 +1289,17 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             body_tt.push(LocatedToken::new(self.location, Punct(Semicolon)));
         }
 
+        // The definition ends with the last source token consumed for it.
+        let definition_end = self.end_since(entry_start);
+
+        // The body is exactly its source tokens; the braces and semicolons
+        // pushed above, and those the indent processor inserts, have no width.
+        let body_range = {
+            let mut real = body_tt.iter().filter(|t| t.has_width());
+            real.next()
+                .map(|first| first.location..real.last().unwrap_or(first).end)
+        };
+
         let code = if self.procs {
             let result = {
                 let mut subparser: Parser<'ctx, '_, '_> = Parser::new(self.context, body_tt);
@@ -1263,7 +1325,6 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             None
         };
 
-        let body_end = self.updated_location().to_owned();
         match self.tree.register_proc(
             self.context,
             location,
@@ -1273,7 +1334,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             parameters,
             return_type,
             code,
-            Some(body_start..body_end),
+            body_range,
         ) {
             Ok((idx, proc)) => {
                 proc.docs.extend(docs);
@@ -1288,6 +1349,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                     dest.insert(
                         body_start..self.location,
                         Annotation::ProcBody { idents: new_stack.to_vec(), arity: idx },
+                    );
+                    dest.insert(
+                        entry_start..definition_end,
+                        Annotation::ProcDefinition { idents: new_stack.to_vec(), arity: idx },
                     );
                 }
                 if !absolute
@@ -1495,7 +1560,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             vec![statement]
         };
         for (loc, var_type, name) in vars {
-            self.annotate(loc, || Annotation::LocalVarScope { var: var_type, ident: name });
+            self.annotate_to_next(loc, || Annotation::LocalVarScope { var: var_type, ident: name });
         }
         success(result.into_boxed_slice())
     }
@@ -2547,10 +2612,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
             // term :: ident arglist | ident
             Token::Ident(i, _) => {
-                let first_token = self.updated_location();
+                let name_end = self.end_since(start);
                 match self.arguments(&[], &i)? {
                     Some(args) => {
-                        self.annotate_precise(start..first_token, || Annotation::UnscopedCall { ident: i.clone() });
+                        self.annotate_precise(start..name_end, || Annotation::UnscopedCall { ident: i.clone() });
                         Term::Call(i, args)
                     },
                     None => {
@@ -2606,7 +2671,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             // term :: str_lit | num_lit
             Token::String(val) => Term::String(val),
             Token::Resource(val) => {
-                self.annotate_precise(start..start.add_columns(2 + val.len() as u16), || Annotation::Resource { path: val.as_str().into() });
+                self.annotate(start, || Annotation::Resource { path: val.as_str().into() });
                 Term::Resource(val)
             },
             Token::Int(val) => Term::Int(val),
@@ -2707,7 +2772,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 Ident::default()
             },
         };
-        let end = self.updated_location();
+        let end = self.end_since(start);
 
         let follow = match self.arguments(belongs_to, &ident)? {
             Some(args) => {
@@ -2770,7 +2835,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 Ident::default()
             },
         };
-        let end = self.updated_location();
+        let end = self.end_since(start);
 
         if !belongs_to.is_empty() {
             self.annotate_precise(start..end, || {
@@ -2791,7 +2856,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         let result = self.separated(Punctuation::Comma, Punctuation::RParen, Some(()), |this| {
             let arg_start = this.location;
             let result = this.expression();
-            this.annotate(arg_start, || Annotation::ProcArgument { ident: proc.clone(), index: arguments.len() });
+            this.annotate_to_next(arg_start, || Annotation::ProcArgument { ident: proc.clone(), index: arguments.len() });
             match result {
                 Ok(Some(expr)) => {
                     arguments.push(expr);
@@ -2869,7 +2934,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         }
         let start = self.take();
         let kind = TTKind::from_token(&start);
-        target.push(LocatedToken::new(self.location(), start));
+        target.push(LocatedToken::with_end(self.location(), self.taken_end, start));
         let kind = match kind {
             Some(k) => k,
             None => return SUCCESS,
@@ -2878,7 +2943,8 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         loop {
             self.expected(kind.end());
             if kind.is_end(self.peek()) {
-                target.push(LocatedToken::new(self.location(), self.take()));
+                let token = self.take();
+                target.push(LocatedToken::with_end(self.location(), self.taken_end, token));
                 return SUCCESS;
             } else {
                 self.skipping_location = Some(location);

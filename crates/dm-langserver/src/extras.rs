@@ -72,6 +72,11 @@ pub struct ObjectTreeVar {
     /// Held as serialized `Vec<AnnotationTuple>`: `Annotation` is not `Send`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<serde_json::Value>,
+    /// Source text of the value assigned in this definition, as written.
+    /// Only present when the query set `include_source` and a value is
+    /// assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ObjectTreeProc {
@@ -92,6 +97,10 @@ pub struct ObjectTreeProc {
     /// Held as serialized `Vec<AnnotationTuple>`: `Annotation` is not `Send`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub annotations: Option<serde_json::Value>,
+    /// Source text of the definition, as written. Only present when the query
+    /// set `include_source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 // ----------------------------------------------------------------------------
@@ -119,6 +128,8 @@ pub struct QueryObjectTreeParams {
     pub include_ast: Option<bool>,
     /// Include the parser annotations within each var and proc.
     pub include_annotations: Option<bool>,
+    /// Include the source text of each var and proc definition, as written.
+    pub include_source: Option<bool>,
 }
 pub type QueryObjectTreeResult = ObjectTreeType;
 
@@ -179,5 +190,7 @@ pub struct QueryAnnotationRangeParams {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct AnnotationTuple<Idx = lsp_types::Location> {
     pub range: Idx,
-    pub annotation: Annotation,
+    /// A serialized `Annotation`, with any `dm::Location` inside it converted
+    /// to an LSP `Location`.
+    pub annotation: serde_json::Value,
 }

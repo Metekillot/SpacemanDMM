@@ -122,6 +122,7 @@ impl DefineHistory {
             ifdef_history: Default::default(),
             last_input_loc: location,
             last_printable_input_loc: location,
+            last_input_end: location,
             output: Default::default(),
             danger_idents: Default::default(),
             docs_in: Default::default(),
@@ -147,6 +148,7 @@ impl DefineHistory {
             ifdef_history: Default::default(),
             last_input_loc: self.last_input_loc,
             last_printable_input_loc: self.last_input_loc,
+            last_input_end: self.last_input_loc,
             output: Default::default(),
             danger_idents: Default::default(),
             docs_in: Default::default(),
@@ -280,7 +282,10 @@ enum Include<'ctx> {
     },
     Expansion {
         //name: Ident,
+        /// Start of the macro invocation that produced these tokens.
         location: Location,
+        /// Exclusive end of the macro invocation, including its arguments.
+        end: Location,
         tokens: VecDeque<Token>,
     },
 }
@@ -312,6 +317,8 @@ impl<'ctx> Include<'ctx> {
 #[derive(Debug, Default)]
 struct IncludeStack<'ctx> {
     stack: Vec<Include<'ctx>>,
+    /// Exclusive end of the last token yielded.
+    last_end: Location,
 }
 
 impl<'ctx> IncludeStack<'ctx> {
@@ -337,6 +344,7 @@ impl<'ctx> Iterator for IncludeStack<'ctx> {
             match self.stack.last_mut() {
                 Some(&mut Include::File { ref mut lexer, .. }) => {
                     if let Some(t) = lexer.next() {
+                        self.last_end = t.end;
                         return Some(t);
                     }
                     // else fallthrough to pop()
@@ -344,10 +352,13 @@ impl<'ctx> Iterator for IncludeStack<'ctx> {
                 Some(&mut Include::Expansion {
                     ref mut tokens,
                     location,
-                    ..
+                    end,
                 }) => {
+                    // Expanded tokens have no source text of their own, so
+                    // each covers the whole invocation.
                     if let Some(token) = tokens.pop_front() {
-                        return Some(LocatedToken { location, token });
+                        self.last_end = end;
+                        return Some(LocatedToken::with_end(location, end, token));
                     }
                     // else fallthrough to pop()
                 },
@@ -405,6 +416,8 @@ pub struct Preprocessor<'ctx> {
     multiple_locations: HashMap<FileId, Location>,
     last_input_loc: Location,
     output: VecDeque<LocatedToken>,
+    /// Exclusive end of the token at `last_input_loc`.
+    last_input_end: Location,
     ifdef_stack: Vec<Ifdef>,
     ifdef_history: IntervalTree<Location, bool>,
     annotations: Option<AnnotationTree>,
@@ -444,6 +457,7 @@ impl<'ctx> Preprocessor<'ctx> {
             env_file,
             include_stack: IncludeStack {
                 stack: vec![include],
+                last_end: Default::default(),
             },
             include_locations: Default::default(),
             multiple_locations: Default::default(),
@@ -456,6 +470,7 @@ impl<'ctx> Preprocessor<'ctx> {
             ifdef_history: Default::default(),
             last_input_loc: Default::default(),
             last_printable_input_loc: Default::default(),
+            last_input_end: Default::default(),
             output: Default::default(),
             danger_idents: Default::default(),
             docs_in: Default::default(),
@@ -479,6 +494,7 @@ impl<'ctx> Preprocessor<'ctx> {
             env_file,
             include_stack: IncludeStack {
                 stack: vec![include],
+                last_end: Default::default(),
             },
             include_locations: Default::default(),
             multiple_locations: Default::default(),
@@ -491,6 +507,7 @@ impl<'ctx> Preprocessor<'ctx> {
             ifdef_history: Default::default(),
             last_input_loc: Default::default(),
             last_printable_input_loc: Default::default(),
+            last_input_end: Default::default(),
             output: Default::default(),
             danger_idents: Default::default(),
             docs_in: Default::default(),
@@ -628,6 +645,7 @@ impl<'ctx> Preprocessor<'ctx> {
         let start = self.last_input_loc;
         while let Some(tok) = self.inner_next() {
             self.last_input_loc = tok.location;
+            self.last_input_end = tok.end;
 
             if let Token::Punct(Punctuation::Newline) = tok.token {
                 break;
@@ -729,8 +747,11 @@ impl<'ctx> Preprocessor<'ctx> {
     }
 
     fn push_output(&mut self, token: Token) {
-        self.output
-            .push_back(LocatedToken::new(self.last_input_loc, token));
+        self.output.push_back(LocatedToken::with_end(
+            self.last_input_loc,
+            self.last_input_end,
+            token,
+        ));
     }
 
     fn inner_next(&mut self) -> Option<LocatedToken> {
@@ -1172,6 +1193,7 @@ impl<'ctx> Preprocessor<'ctx> {
                             //name: ident.to_owned(),
                             tokens: subst.into_iter().collect(),
                             location: self.last_input_loc,
+                            end: self.include_stack.last_end,
                         });
                         return Ok(());
                     },
@@ -1194,7 +1216,11 @@ impl<'ctx> Preprocessor<'ctx> {
                                     Token::InterpStringEnd(_) => self.in_interp_string -= 1,
                                     _ => {},
                                 }
-                                self.push_output(other);
+                                self.output.push_back(LocatedToken::with_end(
+                                    _last_expected_loc,
+                                    self.include_stack.last_end,
+                                    other,
+                                ));
                                 return Ok(());
                             },
                         }
@@ -1357,6 +1383,8 @@ impl<'ctx> Preprocessor<'ctx> {
                             //name: ident.to_owned(),
                             tokens: expansion,
                             location: self.last_input_loc,
+                            // the end of the closing parenthesis
+                            end: self.include_stack.last_end,
                         });
                         return Ok(());
                     },
@@ -1403,6 +1431,7 @@ impl<'ctx> Iterator for Preprocessor<'ctx> {
 
                 // update last_input_loc and attempt to process the input token
                 self.last_input_loc = tok.location;
+                self.last_input_end = tok.end;
                 if let Err(e) = self.real_next(tok.token, false) {
                     self.context.register_error(e);
                 }
