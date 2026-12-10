@@ -1,4 +1,4 @@
-# metek-cli-lsp-submodule (unreleased, based on suite v1.12)
+# metek-cli-lsp-submodule (based on suite v1.12)
 
 This branch adds language server features for
 [metek-lsp-cli](https://github.com/Metekillot/metek-lsp-cli), a standalone LSP
