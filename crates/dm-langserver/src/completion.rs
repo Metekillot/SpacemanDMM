@@ -1,15 +1,16 @@
 //! Supporting functions for completion and go-to-definition.
 
+use dm::ident;
 use foldhash::{HashSet, HashSetExt};
 
 use lsp_types::*;
 
 use dm::annotation::Annotation;
-use dm::ast::{Ident, PathOp, TypePathSegment};
+use dm::ast::{Ident, PathOp};
 use dm::objtree::{ProcValue, TypeProc, TypeRef, TypeVar};
 
 use crate::symbol_search::contains;
-use crate::{is_constructor_name, Engine, Span};
+use crate::{Engine, Span, is_constructor_name};
 
 #[rustfmt::skip]
 static PROC_KEYWORDS: &[&str] = &[
@@ -53,15 +54,14 @@ static PROC_KEYWORDS: &[&str] = &[
 
 fn item_var(ty: TypeRef, name: &str, var: &TypeVar) -> CompletionItem {
     let mut detail = format!("on {}", ty.pretty_path());
-    if let Some(ref decl) = var.declaration {
-        if decl.var_type.flags.is_const() {
-            if let Some(ref constant) = var.value.constant {
-                if ty.is_root() {
-                    detail = constant.to_string();
-                } else {
-                    detail = format!("{constant} - {detail}");
-                }
-            }
+    if let Some(ref decl) = var.declaration
+        && decl.var_type.flags.is_const()
+        && let Some(ref constant) = var.value.constant
+    {
+        if ty.is_root() {
+            detail = constant.to_string();
+        } else {
+            detail = format!("{constant} - {detail}");
         }
     }
 
@@ -140,17 +140,17 @@ where
     I: Iterator<Item = (Span, &'a Annotation)> + Clone,
 {
     // cut off the part of the path we haven't selected
-    if_annotation! { Annotation::InSequence { index: idx } in iter; {
+    if_annotation! { Annotation::InSequence(idx) in iter; {
         parts = &parts[..::std::cmp::min(idx+1, parts.len())];
     }}
     // if we're on the right side of a 'var/', start the lookup there
-    if let Some(i) = parts.iter().position(|x| x == "var") {
+    if let Some(i) = parts.iter().position(|x| *x == ident!("var")) {
         parts = &parts[i + 1..];
         absolute = true;
     }
     // if we're on the right side of a 'list/', start the lookup there
     while let Some((first, rest)) = parts.split_first() {
-        if first == "list" {
+        if *first == ident!("list") {
             parts = rest;
         } else {
             break;
@@ -159,9 +159,9 @@ where
 
     let mut prefix_parts = &[][..];
     if !absolute {
-        if_annotation! { Annotation::TreeBlock { idents: parts } in iter; {
+        if_annotation! { Annotation::TreeBlock(parts) in iter; {
             prefix_parts = parts;
-            if let Some(i) = prefix_parts.iter().position(|x| x == "var") {
+            if let Some(i) = prefix_parts.iter().position(|x| *x == ident!("var")) {
                 // if we're inside a 'var' block, start the lookup there
                 prefix_parts = &prefix_parts[i+1..];
             }
@@ -175,18 +175,20 @@ impl Engine {
     pub fn follow_type_path<'b, I>(
         &'b self,
         iter: &I,
-        mut parts: &'b [TypePathSegment],
+        mut parts: &'b [(PathOp, Ident)],
     ) -> Option<TypePathResult<'b>>
     where
         I: Iterator<Item = (Span, &'b Annotation)> + Clone,
     {
         // cut off the part of the path we haven't selected
-        if_annotation! { Annotation::InSequence { index: idx } in iter; {
+        if_annotation! { Annotation::InSequence(idx) in iter; {
             parts = &parts[..::std::cmp::min(idx+1, parts.len())];
         }}
         // if we're on the right side of a 'list/', start the lookup there
         match parts.split_first() {
-            Some((TypePathSegment { op: PathOp::Slash, ident: kwd }, rest)) if kwd == "list" && !rest.is_empty() => parts = rest,
+            Some(((PathOp::Slash, kwd), rest)) if *kwd == ident!("list") && !rest.is_empty() => {
+                parts = rest
+            },
             _ => {},
         }
 
@@ -198,8 +200,7 @@ impl Engine {
                 proc: None,
             });
         }
-
-        let mut ty = match parts[0].op {
+        let mut ty = match parts[0].0 {
             PathOp::Colon => return None, // never finds anything, apparently?
             PathOp::Slash => self.objtree.root(),
             PathOp::Dot => match self.find_type_context(iter) {
@@ -211,34 +212,32 @@ impl Engine {
         // follow the path ops until we hit 'proc' or 'verb'
         let mut iter = parts.iter();
         let mut decl = None;
-        for TypePathSegment { op, ident: name } in iter.by_ref() {
-            if name == "proc" {
+        for &(op, ref name) in iter.by_ref() {
+            if *name == ident!("proc") {
                 decl = Some("proc");
                 break;
-            } else if name == "verb" {
+            } else if *name == ident!("verb") {
                 decl = Some("verb");
                 break;
             }
-            if let Some(next) = ty.navigate(*op, name) {
+            if let Some(next) = ty.navigate(op, name) {
                 ty = next;
             } else {
                 break;
             }
         }
         let mut proc = None;
-        if decl.is_some() {
-            if let Some(TypePathSegment { ident: proc_name, .. }) = iter.next() {
-                // '/datum/proc/proc_name'
-                if let Some(proc_ref) = ty.get_proc(proc_name) {
-                    proc = Some((proc_name.as_str(), proc_ref.get()));
-                }
-            }
-            // else '/datum/proc', no results
+        if decl.is_some()
+            // `/datum/proc` has no results, but if there's a proc name...
+            && let Some((_, proc_name)) = iter.next()
+            // ... then it's `/datum/proc/proc_name`
+            && let Some(proc_ref) = ty.get_proc(proc_name)
+        {
+            proc = Some((proc_name.as_str(), proc_ref.get()));
         }
-        // '/datum'
+        // Just `/datum`
         Some(TypePathResult { ty, decl, proc })
     }
-
 
     pub fn tree_completions(
         &self,
@@ -322,7 +321,7 @@ impl Engine {
         &'b self,
         results: &mut Vec<CompletionItem>,
         iter: &I,
-        parts: &'b [TypePathSegment],
+        parts: &'b [(PathOp, Ident)],
         _last_op: PathOp,
         query: &str,
     ) where
@@ -375,9 +374,8 @@ impl Engine {
                             continue;
                         }
                         // declarations only
-                        let proc_decl = match proc.declaration.as_ref() {
-                            Some(decl) => decl,
-                            None => continue,
+                        let Some(proc_decl) = proc.declaration.as_ref() else {
+                            continue;
                         };
                         if proc_decl.kind.is_verb() != (decl == "verb") {
                             continue;
@@ -418,33 +416,32 @@ impl Engine {
 
         // local variables
         for (_, annotation) in iter.clone() {
-            if let Annotation::LocalVarScope { var: _var_type, ident: name } = annotation {
-                if contains(name, query) {
-                    results.push(CompletionItem {
-                        label: name.as_str().to_owned(),
-                        kind: Some(CompletionItemKind::VARIABLE),
-                        detail: Some("(local)".to_owned()),
-                        ..Default::default()
-                    });
-                }
+            if let Annotation::LocalVarScope(_var_type, name) = annotation
+                && contains(name, query)
+            {
+                results.push(CompletionItem {
+                    label: name.as_str().to_owned(),
+                    kind: Some(CompletionItemKind::VARIABLE),
+                    detail: Some("(local)".to_owned()),
+                    ..Default::default()
+                });
             }
         }
 
         // proc parameters
         let ty = ty.unwrap_or_else(|| self.objtree.root());
-        if let Some((proc_name, idx)) = proc_name {
-            if let Some(proc) = ty.get().procs.get(proc_name) {
-                if let Some(value) = proc.value.get(idx) {
-                    for param in value.parameters.iter() {
-                        if contains(&param.name, query) {
-                            results.push(CompletionItem {
-                                label: param.name.as_str().to_owned(),
-                                kind: Some(CompletionItemKind::VARIABLE),
-                                detail: Some("(parameter)".to_owned()),
-                                ..Default::default()
-                            });
-                        }
-                    }
+        if let Some((proc_name, idx)) = proc_name
+            && let Some(proc) = ty.get().procs.get(proc_name)
+            && let Some(value) = proc.value.get(idx)
+        {
+            for param in value.parameters.iter() {
+                if contains(&param.name, query) {
+                    results.push(CompletionItem {
+                        label: param.name.as_str().to_owned(),
+                        kind: Some(CompletionItemKind::VARIABLE),
+                        detail: Some("(parameter)".to_owned()),
+                        ..Default::default()
+                    });
                 }
             }
         }
@@ -458,7 +455,7 @@ impl Engine {
                         label: name.as_str().to_owned(),
                         kind: Some(CompletionItemKind::CONSTANT),
                         detail: Some(define.display_with_name(name).to_string()),
-                        documentation: item_documentation(define.docs()),
+                        documentation: item_documentation(&define.docs),
                         ..Default::default()
                     });
                 }

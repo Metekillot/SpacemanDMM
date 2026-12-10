@@ -5,13 +5,13 @@ use std::mem::take;
 
 use ndarray::Array3;
 
-use dm::lexer::{from_utf8_or_latin1, LocationTracker};
-use dm::{DMError, Location};
+use dm::lexer::{LocationTracker, from_utf8_or_latin1};
+use dm::{DMError, FileId, Location};
 
 use super::{Key, KeyType, Map, Prefab};
 
 pub fn parse_map(map: &mut Map, path: &std::path::Path) -> Result<(), DMError> {
-    let file_id = Default::default();
+    let file_id = FileId::UNKNOWN;
     let mut chars = LocationTracker::new(file_id, dm::lexer::buffer_file(file_id, path)?.into());
 
     let mut in_comment_line = false;
@@ -33,9 +33,9 @@ pub fn parse_map(map: &mut Map, path: &std::path::Path) -> Result<(), DMError> {
     let mut escaping = false;
     let mut skip_whitespace = false;
 
-    let mut curr_key_start_location = Location::default();
+    let mut curr_key_start_location = Location::UNKNOWN;
 
-    let mut curr_datum_start_location = Location::default();
+    let mut curr_datum_start_location = Location::UNKNOWN;
     macro_rules! set_curr_datum_start_location {
         () => {
             if curr_datum.is_empty() {
@@ -47,14 +47,14 @@ pub fn parse_map(map: &mut Map, path: &std::path::Path) -> Result<(), DMError> {
     macro_rules! insert_current_var {
         () => {
             curr_prefab.vars.insert(
-                from_utf8_or_latin1(take(&mut curr_var)),
+                from_utf8_or_latin1(take(&mut curr_var)).into(),
                 dm::constants::evaluate_str(curr_datum_start_location, &take(&mut curr_datum))
                     .map_err(|e| {
                         e.with_note(
                             curr_key_start_location,
                             format!(
                                 "within key: \"{}\"",
-                                super::FormatKey(curr_key_length, super::Key(curr_key))
+                                super::Key(curr_key).display(curr_key_length)
                             ),
                         )
                     })?,
@@ -238,7 +238,7 @@ pub fn parse_map(map: &mut Map, path: &std::path::Path) -> Result<(), DMError> {
                         return Err(DMError::new(
                             chars.location(),
                             format!("bad digit {ch:?} in map coordinate"),
-                        ))
+                        ));
                     },
                 }
             }

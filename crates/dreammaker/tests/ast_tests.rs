@@ -2,18 +2,17 @@ extern crate dreammaker as dm;
 
 use core::panic;
 
+use dm::Preprocessor;
 use dm::ast::*;
 use dm::constants::*;
 use dm::objtree::ObjectTree;
-use dm::preprocessor::Preprocessor;
 use dm::*;
 
 fn with_code<F: FnOnce(Context, ObjectTree)>(code: &'static str, f: F) {
     let context = Context::default();
     let path = std::path::PathBuf::from(r"test.dm");
     let pp = Preprocessor::from_buffer(&context, path, code.trim());
-    let indents = indents::IndentProcessor::new(&context, pp);
-    let mut parser = parser::Parser::new(&context, indents);
+    let mut parser = Parser::new(&context, pp);
     parser.enable_procs();
     let _tree = parser.parse_object_tree();
 
@@ -105,7 +104,7 @@ var/global/bill = 1
                 panic!("Failed to constant evaluate :: proc operator")
             };
             if let Constant::Prefab(value) = constant {
-                let pop_list = FormatTreePath(&value.path).to_string();
+                let pop_list = value.path.to_string();
                 assert_eq!(pop_list, "/datum/test/proc/reference")
             } else {
                 panic!(
@@ -159,7 +158,7 @@ var/global/bill = 1
             };
             match &follow.first().unwrap().elem {
                 Follow::StaticField(field) => {
-                    if field != "base" {
+                    if field.as_str() != "base" {
                         panic!("/datum/test::base did not eval base as the var to read")
                     }
                 },
@@ -182,7 +181,7 @@ var/global/bill = 1
             };
             match &follow.first().unwrap().elem {
                 Follow::StaticField(field) => {
-                    if field != "stat" {
+                    if field.as_str() != "stat" {
                         panic!("larry::stat did not eval stat as the var to read")
                     }
                 },
@@ -206,7 +205,7 @@ var/global/bill = 1
             };
             match &follow.first().unwrap().elem {
                 Follow::ProcReference(proc_name) => {
-                    if proc_name != "reference" {
+                    if proc_name.as_str() != "reference" {
                         panic!(
                             "/datum/test::reference() did not eval reference() as the ref to read"
                         )
@@ -231,7 +230,7 @@ var/global/bill = 1
             };
             match &follow.first().unwrap().elem {
                 Follow::StaticField(field) => {
-                    if field != "stat" {
+                    if field.as_str() != "stat" {
                         panic!("/datum/test::stat did not eval stat as the var to set")
                     }
                 },
@@ -247,7 +246,7 @@ var/global/bill = 1
             };
             match &term.elem {
                 Term::GlobalCall(function, _) => {
-                    if function != "extra" {
+                    if function.as_str() != "extra" {
                         panic!("::extra() did not eval extra as the proc to call")
                     }
                 },
@@ -270,7 +269,7 @@ var/global/bill = 1
             };
             match &term.elem {
                 Term::GlobalIdent(field) => {
-                    if field != "bill" {
+                    if field.as_str() != "bill" {
                         panic!("::bill did not eval bill as the global var to read")
                     }
                 },

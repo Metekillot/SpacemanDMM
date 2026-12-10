@@ -1,9 +1,9 @@
 extern crate dreammaker as dm;
 
-use dm::constants::*;
+use dm::{Location, Preprocessor, constants::Constant};
 
 fn eval(code: &str) -> Result<Constant, dm::DMError> {
-    dm::constants::evaluate_str(Default::default(), code.as_bytes())
+    dm::constants::evaluate_str(Location::UNKNOWN, code.as_bytes())
 }
 
 #[test]
@@ -17,7 +17,7 @@ fn floating_point_rgb() {
 
 #[test]
 fn rgb_base() {
-    assert_eq!(eval("rgb(0, 255, 0)").unwrap(), Constant::string("#00ff00"),);
+    assert_eq!(eval("rgb(0, 255, 0)").unwrap(), Constant::string("#00ff00"));
     assert_eq!(
         eval("rgb(50, 50, 50)").unwrap(),
         Constant::string("#323232"),
@@ -113,4 +113,16 @@ fn no_fexists_outside_preproc() {
         eval("fexists()").unwrap_err().description(),
         "non-constant function call: fexists",
     );
+}
+
+#[test]
+fn fexists_in_included_file() {
+    let context = dm::Context::default();
+    Preprocessor::from_buffer(
+        &context,
+        "tests/root.dme".into(),
+        "#include \"fexists/child.dm\"\n",
+    )
+    .count();
+    context.assert_success();
 }

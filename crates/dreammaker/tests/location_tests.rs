@@ -1,6 +1,6 @@
 extern crate dreammaker as dm;
 
-use dm::lexer::*;
+use dm::{FileId, lexer::*};
 
 #[test]
 fn simple_location_test() {
@@ -19,18 +19,17 @@ fn simple_location_test() {
     .trim();
 
     let context = Default::default();
-    let located_tokens: Vec<_> =
-        Lexer::new(&context, Default::default(), code.as_bytes()).collect();
+    let located_tokens: Vec<_> = Lexer::new(&context, FileId::UNKNOWN, code.as_bytes()).collect();
     context.assert_success();
 
-    assert_eq!(located_tokens[0].location.line, 1);
-    assert_eq!(located_tokens[0].location.column, 1);
+    assert_eq!(located_tokens[0].start.line, 1);
+    assert_eq!(located_tokens[0].start.column, 1);
 
     println!("---- lexer ----");
     for token in located_tokens.iter() {
         println!(
             "{}:{}: {:?}",
-            token.location.line, token.location.column, token.token
+            token.start.line, token.start.column, token.token
         );
     }
 
@@ -41,13 +40,12 @@ fn simple_location_test() {
     }
 
     println!("---- indent processor ----");
-    let indented_tokens: Vec<_> =
-        dm::indents::IndentProcessor::new(&context, located_tokens).collect();
+    let indented_tokens: Vec<_> = dm::IndentProcessor::new(&context, located_tokens).collect();
     context.assert_success();
     for token in indented_tokens.iter() {
         println!(
             "{}:{}: {:?}",
-            token.location.line, token.location.column, token.token
+            token.start.line, token.start.column, token.token
         );
     }
     let reconstructed = reconstruct(&indented_tokens, true);
@@ -59,8 +57,8 @@ fn reconstruct(tokens: &[LocatedToken], iffy: bool) -> String {
     for token in tokens.iter() {
         use std::fmt::Write;
 
-        let line = token.location.line.checked_sub(1).unwrap() as usize;
-        let column = token.location.column.checked_sub(1).unwrap() as usize;
+        let line = token.start.line.checked_sub(1).unwrap() as usize;
+        let column = token.start.column.checked_sub(1).unwrap() as usize;
 
         if reconstructed.len() > line + 1 {
             panic!("line numbers went backwards");

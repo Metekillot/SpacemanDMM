@@ -1,78 +1,70 @@
 //! BYOND built-in types, procs, and vars.
 
-use builtins_proc_macro::builtins_table;
-
+use crate::Location;
 use crate::ast::Ident;
-
-use super::constants::Constant;
-use super::docs::{BuiltinDocs, DocCollection};
-use super::objtree::*;
-use super::preprocessor::{Define, DefineMap};
-use super::Location;
+use crate::constants::Constant;
+use crate::docs::{BuiltinDocs, DocCollection};
+use crate::objtree::ObjectTreeBuilder;
+use crate::preprocessor::{Define, DefineMap};
 
 const DM_VERSION: i32 = 516;
 const DM_BUILD: i32 = 1666;
 
 /// Register BYOND builtin macros to the given define map.
 pub fn default_defines(defines: &mut DefineMap) {
-    use super::lexer::Token::*;
-    use super::lexer::*;
-    let location = Location::builtins();
+    use crate::lexer::Token::{self, *};
+    let location = Location::BUILTINS;
 
     // #define EXCEPTION(value) new /exception(value)
     defines.insert(
         ident!("EXCEPTION"),
-        (
+        Define {
             location,
-            Define::Function {
-                params: vec![ident!("value")],
-                variadic: false,
-                subst: vec![
-                    Ident(ident!("new"), true),
-                    Punct(Punctuation::Slash),
-                    Ident(ident!("exception"), false),
-                    Punct(Punctuation::LParen),
-                    Ident(ident!("value"), false),
-                    Punct(Punctuation::RParen),
-                ],
-                docs: Default::default(),
-            },
-        ),
+            params: vec![ident!("value")],
+            variadic: false,
+            subst: vec![
+                Ident(ident!("new"), true),
+                Token![/],
+                Ident(ident!("exception"), false),
+                Token!['('],
+                Ident(ident!("value"), false),
+                Token![')'],
+            ],
+            docs: Default::default(),
+        },
     );
 
     // #define ASSERT(expression) if (!(expression)) { CRASH("[__FILE__]:[__LINE__]:Assertion Failed: [#X]") }
     defines.insert(
         ident!("ASSERT"),
-        (
+        Define {
             location,
-            Define::Function {
-                params: vec![ident!("expression")],
-                variadic: false,
-                subst: vec![
-                    Ident(ident!("if"), true),
-                    Punct(Punctuation::LParen),
-                    Punct(Punctuation::Not),
-                    Punct(Punctuation::LParen),
-                    Ident(ident!("expression"), false),
-                    Punct(Punctuation::RParen),
-                    Punct(Punctuation::RParen),
-                    Punct(Punctuation::LBrace),
-                    Ident(ident!("CRASH"), false),
-                    Punct(Punctuation::LParen),
-                    InterpStringBegin("".to_owned()),
-                    Ident(ident!("__FILE__"), false),
-                    InterpStringPart(":".to_owned()),
-                    Ident(ident!("__LINE__"), false),
-                    InterpStringPart(":Assertion Failed: ".to_owned()),
-                    Punct(Punctuation::Hash),
-                    Ident(ident!("expression"), false),
-                    InterpStringEnd("".to_owned()),
-                    Punct(Punctuation::RParen),
-                    Punct(Punctuation::RBrace),
-                ],
-                docs: Default::default(),
-            },
-        ),
+            params: vec![ident!("expression")],
+            variadic: false,
+            subst: vec![
+                Ident(ident!("if"), true),
+                Token!['('],
+                Token![!],
+                Token!['('],
+                Ident(ident!("expression"), false),
+                Token![')'],
+                Token![')'],
+                Token!['{'],
+                Ident(ident!("CRASH"), false),
+                Token!['('],
+                InterpStringBegin(ident!("")),
+                Ident(ident!("__FILE__"), false),
+                InterpStringPart(ident!(":")),
+                Ident(ident!("__LINE__"), false),
+                InterpStringPart(ident!(":Assertion Failed: ")),
+                Token![#],
+                Ident(ident!("expression"), false),
+                InterpStringEnd(ident!("")),
+                Token![')'],
+                Token!['}'],
+            ],
+            docs: Default::default(),
+        },
     );
 
     // constants
@@ -80,13 +72,7 @@ pub fn default_defines(defines: &mut DefineMap) {
         for &(name, ref value) in values {
             let previous = defines.insert(
                 crate::ast::Ident::from_static(name),
-                (
-                    Location::builtins(),
-                    Define::Constant {
-                        subst: value.to_vec(),
-                        docs: Default::default(),
-                    },
-                ),
+                Define::constant(Location::BUILTINS, value.to_vec()),
             );
             assert!(previous.is_none(), "redefined: {}", name);
         }
@@ -238,11 +224,7 @@ pub fn default_defines(defines: &mut DefineMap) {
 pub fn register_builtins(tree: &mut ObjectTreeBuilder) {
     fn path(path: &'static [&'static str]) -> Constant {
         Constant::Prefab(Box::new(super::constants::Pop {
-            path: path
-                .iter()
-                .copied()
-                .map(Ident::from_static)
-                .collect::<Box<[_]>>(),
+            path: path.iter().copied().map(Ident::from_static).collect(),
             vars: Default::default(),
         }))
     }
@@ -258,12 +240,12 @@ pub fn register_builtins(tree: &mut ObjectTreeBuilder) {
         };
     }
     macro_rules! string {
-        ($e:expr) => {
+        ($e:tt) => {
             Constant::String(ident!($e))
         };
     }
 
-    builtins_table! {
+    dreammaker_macros::builtins_table! {
         #[dm_ref("/DM/vars")]
         var/const/vars;
 
@@ -693,7 +675,7 @@ pub fn register_builtins(tree: &mut ObjectTreeBuilder) {
         atom/var/color;
         atom/var/list/atom/contents;  // TODO: editable on movables only
         atom/var/density = int!(0);
-        atom/var/desc;
+        atom/var/desc = string!("");
         atom/var/dir = int!(2);
         atom/var/gender = string!("neuter");
         atom/var/icon/icon;
@@ -728,7 +710,7 @@ pub fn register_builtins(tree: &mut ObjectTreeBuilder) {
         atom/var/pixloc/pixloc;
 
         atom/var/plane = int!(0);
-        atom/var/suffix;
+        atom/var/suffix = string!("");
         atom/var/text;
         atom/var/matrix/transform;
         atom/var/tmp/list/underlays;  // not editable
@@ -1061,16 +1043,16 @@ pub fn register_builtins(tree: &mut ObjectTreeBuilder) {
         database/query/proc/RowsAffected();
 
         image;
-        image/var/alpha;
+        image/var/alpha = int!(255);
         image/var/appearance;
-        image/var/appearance_flags;
-        image/var/blend_mode;
+        image/var/appearance_flags = int!(0);
+        image/var/blend_mode = int!(0);
         image/var/color;
-        image/var/desc;
+        image/var/desc = string!("");
         image/var/icon/icon;
         image/var/icon_state;
         image/var/text;
-        image/var/dir;
+        image/var/dir = int!(2);
         image/var/list/underlays;
         image/var/list/overlays;
         image/var/atom/loc;
@@ -1113,9 +1095,9 @@ pub fn register_builtins(tree: &mut ObjectTreeBuilder) {
         image/var/name;
         image/var/opacity;
         image/var/screen_loc;
-        image/var/suffix;
+        image/var/suffix = string!("");
         image/var/verbs;
-        image/var/vis_flags;
+        image/var/vis_flags = int!(0);
 
         image/New(icon, loc, icon_state, layer, dir);
 
@@ -1204,7 +1186,7 @@ pub fn register_builtins(tree: &mut ObjectTreeBuilder) {
 
         atom/var/render_target;
         atom/var/render_source;
-        atom/var/vis_flags;
+        atom/var/vis_flags = int!(0);
 
         client/proc/MeasureText(text, style, width/*=0*/);
         client/proc/SoundQuery();

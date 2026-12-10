@@ -1,4 +1,6 @@
-//! Exact source ranges of parser annotations and `ProcValue::body_range`.
+//! Exact source ranges of parser annotations and `ProcValue::body_range`,
+//! including the `VariableValue` and `ProcDefinition` annotations the language
+//! server slices to return the source text of var values and proc definitions.
 //!
 //! The intended behavior is that a range covers exactly the source text of
 //! the construct it describes: no trailing whitespace, no trailing comment,
@@ -22,9 +24,9 @@
 
 extern crate dreammaker as dm;
 
+use dm::Location;
 use dm::annotation::{Annotation, AnnotationTree};
 use dm::objtree::ObjectTree;
-use dm::Location;
 
 struct Parsed {
     src: String,
@@ -36,13 +38,12 @@ struct Parsed {
 /// annotations enabled, parser annotating while building the object tree.
 fn parse(src: &str) -> Parsed {
     let context = dm::Context::default();
-    let mut pp =
-        dm::preprocessor::Preprocessor::from_buffer(&context, "test.dm".into(), src.to_owned());
+    let mut pp = dm::Preprocessor::from_buffer(&context, "test.dm".into(), src.to_owned());
     pp.enable_annotations();
     let mut annotations = AnnotationTree::default();
     let tree = {
-        let indent = dm::indents::IndentProcessor::new(&context, &mut pp);
-        let mut parser = dm::parser::Parser::new(&context, indent);
+        let indent = dm::IndentProcessor::new(&context, &mut pp);
+        let mut parser = dm::Parser::new(&context, indent);
         parser.enable_procs();
         parser.annotate_to(&mut annotations);
         parser.parse_object_tree()
@@ -113,12 +114,12 @@ fn assert_covers(
 }
 
 fn is_unscoped_var(name: &str) -> impl Fn(&Annotation) -> bool + '_ {
-    move |a| matches!(a, Annotation::UnscopedVar { ident } if ident.as_str() == name)
+    move |a| matches!(a, Annotation::UnscopedVar(ident) if ident.as_str() == name)
 }
 
 fn is_tree_path<'a>(idents: &'a [&'a str]) -> impl Fn(&Annotation) -> bool + 'a {
     move |a| {
-        matches!(a, Annotation::TreePath { idents: got, .. }
+        matches!(a, Annotation::TreePath(_, got)
             if got.iter().map(|i| i.as_str()).eq(idents.iter().copied()))
     }
 }
@@ -164,7 +165,7 @@ fn unscoped_var_before_punctuation() {
 fn scoped_var_before_operator() {
     let p = parse("/proc/test(x)\n\treturn x.y + 1\n");
     let is_scoped_y =
-        |a: &Annotation| matches!(a, Annotation::ScopedVar { ident, .. } if ident.as_str() == "y");
+        |a: &Annotation| matches!(a, Annotation::ScopedVar(_, ident) if ident.as_str() == "y");
     assert_covers(&p, "ScopedVar y", is_scoped_y, (2, 11), "y");
 }
 
@@ -173,7 +174,7 @@ fn unscoped_call_name() {
     // guard
     let p = parse("/proc/test()\n\tfoo(1)\n");
     let is_call =
-        |a: &Annotation| matches!(a, Annotation::UnscopedCall { ident } if ident.as_str() == "foo");
+        |a: &Annotation| matches!(a, Annotation::UnscopedCall(ident) if ident.as_str() == "foo");
     assert_covers(&p, "UnscopedCall foo", is_call, (2, 2), "foo");
 }
 
@@ -182,20 +183,26 @@ fn scoped_call_name() {
     // guard
     let p = parse("/proc/test(x)\n\tx.bar(2)\n");
     let is_call =
-        |a: &Annotation| matches!(a, Annotation::ScopedCall { ident, .. } if ident.as_str() == "bar");
+        |a: &Annotation| matches!(a, Annotation::ScopedCall(_, ident) if ident.as_str() == "bar");
     assert_covers(&p, "ScopedCall bar", is_call, (2, 4), "bar");
 }
 
 #[test]
 fn var_tree_path_before_assignment() {
     let p = parse("/obj/foo\n\tvar/a = 1\n");
-    assert_covers(&p, "TreePath var/a", is_tree_path(&["var", "a"]), (2, 2), "var/a");
+    assert_covers(
+        &p,
+        "TreePath var/a",
+        is_tree_path(&["var", "a"]),
+        (2, 2),
+        "var/a",
+    );
 }
 
 #[test]
 fn var_path_segment_before_assignment() {
     let p = parse("/obj/foo\n\tvar/a = 1\n");
-    let is_second_segment = |a: &Annotation| matches!(a, Annotation::InSequence { index: 1 });
+    let is_second_segment = |a: &Annotation| matches!(a, Annotation::InSequence(1));
     assert_covers(&p, "InSequence 1 (a)", is_second_segment, (2, 6), "a");
 }
 
@@ -203,38 +210,48 @@ fn var_path_segment_before_assignment() {
 fn variable_definition_followed_by_another() {
     // guard
     let p = parse("/obj/foo\n\tvar/a = 1 + 2\n\tvar/b = 3\n");
-    let is_a = |a: &Annotation| {
-        matches!(a, Annotation::Variable { idents } if idents.last().is_some_and(|i| i.as_str() == "a"))
-    };
+    let is_a = |a: &Annotation| matches!(a, Annotation::Variable(idents) if idents.last().is_some_and(|i| i.as_str() == "a"));
     assert_covers(&p, "Variable a", is_a, (2, 2), "var/a = 1 + 2");
 }
 
 #[test]
 fn variable_definition_at_end_of_block() {
     let p = parse("/obj/foo\n\tvar/a = 1 + 2\n");
-    let is_variable = |a: &Annotation| matches!(a, Annotation::Variable { .. });
+    let is_variable = |a: &Annotation| matches!(a, Annotation::Variable(..));
     assert_covers(&p, "Variable a", is_variable, (2, 2), "var/a = 1 + 2");
 }
 
 #[test]
 fn variable_definition_before_trailing_comment() {
     let p = parse("/obj/foo\n\tvar/b = 3 // note\n");
-    let is_variable = |a: &Annotation| matches!(a, Annotation::Variable { .. });
+    let is_variable = |a: &Annotation| matches!(a, Annotation::Variable(..));
     assert_covers(&p, "Variable b", is_variable, (2, 2), "var/b = 3");
 }
 
 #[test]
 fn proc_parameter_before_default() {
     let p = parse("/proc/test(x = 5)\n\treturn x\n");
-    assert_covers(&p, "parameter TreePath x", is_tree_path(&["x"]), (1, 12), "x");
+    assert_covers(
+        &p,
+        "parameter TreePath x",
+        is_tree_path(&["x"]),
+        (1, 12),
+        "x",
+    );
 }
 
 #[test]
 fn proc_header() {
     // guard
     let p = parse("/proc/test(x = 5, y as num)\n\treturn x\n");
-    let is_header = |a: &Annotation| matches!(a, Annotation::ProcHeader { .. });
-    assert_covers(&p, "ProcHeader test", is_header, (1, 1), "/proc/test(x = 5, y as num)");
+    let is_header = |a: &Annotation| matches!(a, Annotation::ProcHeader(..));
+    assert_covers(
+        &p,
+        "ProcHeader test",
+        is_header,
+        (1, 1),
+        "/proc/test(x = 5, y as num)",
+    );
 }
 
 #[test]
@@ -245,12 +262,16 @@ fn missing_ident_is_a_point_after_the_dot() {
     let points: Vec<(Location, Location)> = p
         .annotations
         .iter()
-        .filter(|(_, a)| matches!(a, Annotation::ScopedMissingIdent { .. }))
+        .filter(|(_, a)| matches!(a, Annotation::ScopedMissingIdent(..)))
         .map(|(r, _)| (r.start, r.end))
         .collect();
     assert_eq!(points.len(), 1, "found {points:?}");
     let (start, end) = points[0];
-    assert_eq!((start.line, start.column), (2, 11), "point should sit just after the `.`");
+    assert_eq!(
+        (start.line, start.column),
+        (2, 11),
+        "point should sit just after the `.`"
+    );
     assert_eq!(end, start.pred(), "point annotation should be zero-width");
 }
 
@@ -292,10 +313,10 @@ fn body_range_stays_in_file_of_proc_that_ends_an_include() {
     std::fs::write(dir.join("test.dme"), "#include \"last.dm\"\n").unwrap();
 
     let context = dm::Context::default();
-    let pp = dm::preprocessor::Preprocessor::new(&context, dir.join("test.dme")).unwrap();
+    let pp = dm::Preprocessor::new(&context, dir.join("test.dme")).unwrap();
     let tree = {
-        let indent = dm::indents::IndentProcessor::new(&context, pp);
-        let mut parser = dm::parser::Parser::new(&context, indent);
+        let indent = dm::IndentProcessor::new(&context, pp);
+        let mut parser = dm::Parser::new(&context, indent);
         parser.enable_procs();
         parser.parse_object_tree()
     };
@@ -303,29 +324,39 @@ fn body_range_stays_in_file_of_proc_that_ends_an_include() {
 
     let proc_file = tree.root().get().procs["last"].value[0].location.file;
     let r = body_range(&tree, "last");
-    assert_eq!(r.start.file, proc_file, "body_range starts outside the proc's file: {r:?}");
-    assert_eq!(r.end.file, proc_file, "body_range ends outside the proc's file: {r:?}");
-    assert_eq!(covered_exclusive(included, r.start, r.end), "return 1", "body_range {r:?}");
+    assert_eq!(
+        r.start.file, proc_file,
+        "body_range starts outside the proc's file: {r:?}"
+    );
+    assert_eq!(
+        r.end.file, proc_file,
+        "body_range ends outside the proc's file: {r:?}"
+    );
+    assert_eq!(
+        covered_exclusive(included, r.start, r.end),
+        "return 1",
+        "body_range {r:?}"
+    );
 }
 
 #[test]
 fn variable_definition_with_string_value() {
     let p = parse("/obj/foo\n\tvar/s = \"hi\"\n");
-    let is_variable = |a: &Annotation| matches!(a, Annotation::Variable { .. });
+    let is_variable = |a: &Annotation| matches!(a, Annotation::Variable(..));
     assert_covers(&p, "Variable s", is_variable, (2, 2), "var/s = \"hi\"");
 }
 
 #[test]
 fn resource_literal() {
     let p = parse("/obj/foo\n\ticon = 'icon.dmi'\n");
-    let is_resource = |a: &Annotation| matches!(a, Annotation::Resource { .. });
+    let is_resource = |a: &Annotation| matches!(a, Annotation::Resource(..));
     assert_covers(&p, "Resource", is_resource, (2, 9), "'icon.dmi'");
 }
 
 #[test]
 fn variable_definition_at_end_of_file_without_newline() {
     let p = parse("/obj/foo\n\tvar/a = 10");
-    let is_variable = |a: &Annotation| matches!(a, Annotation::Variable { .. });
+    let is_variable = |a: &Annotation| matches!(a, Annotation::Variable(..));
     assert_covers(&p, "Variable a", is_variable, (2, 2), "var/a = 10");
 }
 
@@ -335,14 +366,14 @@ fn variable_definition_at_end_of_file_without_newline() {
 #[test]
 fn variable_definition_with_constant_macro() {
     let p = parse("#define FOO 5\n/obj/foo\n\tvar/a = FOO\n");
-    let is_variable = |a: &Annotation| matches!(a, Annotation::Variable { .. });
+    let is_variable = |a: &Annotation| matches!(a, Annotation::Variable(..));
     assert_covers(&p, "Variable a", is_variable, (3, 2), "var/a = FOO");
 }
 
 #[test]
 fn variable_definition_with_function_macro() {
     let p = parse("#define ADD(x, y) (x + y)\n/obj/foo\n\tvar/a = ADD(1, 2)\n");
-    let is_variable = |a: &Annotation| matches!(a, Annotation::Variable { .. });
+    let is_variable = |a: &Annotation| matches!(a, Annotation::Variable(..));
     assert_covers(&p, "Variable a", is_variable, (3, 2), "var/a = ADD(1, 2)");
 }
 
@@ -353,71 +384,184 @@ fn variable_definition_with_function_macro() {
 fn body_range_of_brace_body() {
     let p = parse("/proc/test() {\n\treturn 1\n}\n");
     let r = body_range(&p.tree, "test");
-    assert_eq!(covered_exclusive(&p.src, r.start, r.end), "return 1", "body_range {r:?}");
+    assert_eq!(
+        covered_exclusive(&p.src, r.start, r.end),
+        "return 1",
+        "body_range {r:?}"
+    );
 }
 
 #[test]
 fn body_range_of_same_line_body() {
     let p = parse("/proc/test() return 1\n/proc/other()\n\treturn 2\n");
     let r = body_range(&p.tree, "test");
-    assert_eq!(covered_exclusive(&p.src, r.start, r.end), "return 1", "body_range {r:?}");
+    assert_eq!(
+        covered_exclusive(&p.src, r.start, r.end),
+        "return 1",
+        "body_range {r:?}"
+    );
 }
 
 #[test]
 fn body_range_of_empty_body_is_none() {
     let p = parse("/proc/test();\n/proc/other()\n\treturn 2\n");
     let proc = &p.tree.root().get().procs["test"].value[0];
-    assert_eq!(proc.body_range, None, "a proc without a body has no body_range");
+    assert_eq!(
+        proc.body_range, None,
+        "a proc without a body has no body_range"
+    );
 }
 
 // ----------------------------------------------------------------------------
 // ProcDefinition: the exact source text of a whole proc definition
 
 fn is_proc_definition(a: &Annotation) -> bool {
-    matches!(a, Annotation::ProcDefinition { .. })
+    matches!(a, Annotation::ProcDefinition(..))
 }
 
 #[test]
 fn proc_definition_of_indented_body() {
     let p = parse("/proc/first()\n\treturn 1\n\n/proc/second()\n\treturn 2\n");
-    assert_covers(&p, "ProcDefinition first", is_proc_definition, (1, 1), "/proc/first()\n\treturn 1");
+    assert_covers(
+        &p,
+        "ProcDefinition first",
+        is_proc_definition,
+        (1, 1),
+        "/proc/first()\n\treturn 1",
+    );
+}
+
+#[test]
+fn proc_definition_covers_all_statements() {
+    let p = parse("/proc/test(x)\n\tif (x)\n\t\treturn 1\n\tx += 2\n");
+    assert_covers(
+        &p,
+        "ProcDefinition test",
+        is_proc_definition,
+        (1, 1),
+        "/proc/test(x)\n\tif (x)\n\t\treturn 1\n\tx += 2",
+    );
 }
 
 #[test]
 fn proc_definition_excludes_trailing_comments() {
     let p = parse("/proc/test()\n\treturn 1 // done\n// about next\n/proc/next()\n\treturn 2\n");
-    assert_covers(&p, "ProcDefinition test", is_proc_definition, (1, 1), "/proc/test()\n\treturn 1");
+    assert_covers(
+        &p,
+        "ProcDefinition test",
+        is_proc_definition,
+        (1, 1),
+        "/proc/test()\n\treturn 1",
+    );
 }
 
 #[test]
 fn proc_definition_of_brace_body_includes_braces() {
     let p = parse("/proc/test() {\n\treturn 1\n}\n");
-    assert_covers(&p, "ProcDefinition test", is_proc_definition, (1, 1), "/proc/test() {\n\treturn 1\n}");
+    assert_covers(
+        &p,
+        "ProcDefinition test",
+        is_proc_definition,
+        (1, 1),
+        "/proc/test() {\n\treturn 1\n}",
+    );
+}
+
+#[test]
+fn proc_definition_of_same_line_body() {
+    let p = parse("/proc/test() return 1\n/proc/other()\n\treturn 2\n");
+    assert_covers(
+        &p,
+        "ProcDefinition test",
+        is_proc_definition,
+        (1, 1),
+        "/proc/test() return 1",
+    );
 }
 
 #[test]
 fn proc_definition_without_body() {
     let p = parse("/proc/test();\n/proc/other()\n\treturn 2\n");
-    assert_covers(&p, "ProcDefinition test", is_proc_definition, (1, 1), "/proc/test();");
+    assert_covers(
+        &p,
+        "ProcDefinition test",
+        is_proc_definition,
+        (1, 1),
+        "/proc/test();",
+    );
 }
 
 #[test]
 fn proc_definition_under_a_type() {
     let p = parse("/obj/foo\n\tproc/bar(x)\n\t\treturn x + 1\n");
-    assert_covers(&p, "ProcDefinition bar", is_proc_definition, (2, 2), "proc/bar(x)\n\t\treturn x + 1");
+    assert_covers(
+        &p,
+        "ProcDefinition bar",
+        is_proc_definition,
+        (2, 2),
+        "proc/bar(x)\n\t\treturn x + 1",
+    );
+}
+
+#[test]
+fn proc_definition_stays_in_file_of_proc_that_ends_an_include() {
+    let dir = std::env::temp_dir().join(format!("dm_proc_definition_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let included = "/proc/last()\n\treturn 1\n";
+    std::fs::write(dir.join("last.dm"), included).unwrap();
+    std::fs::write(dir.join("test.dme"), "#include \"last.dm\"\n").unwrap();
+
+    let context = dm::Context::default();
+    let pp = dm::Preprocessor::new(&context, dir.join("test.dme")).unwrap();
+    let mut annotations = AnnotationTree::default();
+    let tree = {
+        let indent = dm::IndentProcessor::new(&context, pp);
+        let mut parser = dm::Parser::new(&context, indent);
+        parser.enable_procs();
+        parser.annotate_to(&mut annotations);
+        parser.parse_object_tree()
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let proc_file = tree.root().get().procs["last"].value[0].location.file;
+    let found: Vec<_> = annotations
+        .iter()
+        .filter(|(_, a)| is_proc_definition(a))
+        .map(|(r, _)| (r.start, r.end))
+        .collect();
+    assert_eq!(found.len(), 1, "found {found:?}");
+    let (start, end) = found[0];
+    assert_eq!(
+        start.file, proc_file,
+        "ProcDefinition starts outside the proc's file: {found:?}"
+    );
+    assert_eq!(
+        end.file, proc_file,
+        "ProcDefinition ends outside the proc's file: {found:?}"
+    );
+    assert_eq!(
+        covered_inclusive(included, start, end),
+        "/proc/last()\n\treturn 1"
+    );
 }
 
 // ----------------------------------------------------------------------------
 // VariableValue: the exact source text of an assigned value
 
 fn is_variable_value(a: &Annotation) -> bool {
-    matches!(a, Annotation::VariableValue { .. })
+    matches!(a, Annotation::VariableValue(..))
 }
 
 #[test]
 fn variable_value_is_only_the_value() {
     let p = parse("/obj/foo\n\tvar/obj/item/wear_suit = null\n");
-    assert_covers(&p, "VariableValue wear_suit", is_variable_value, (2, 27), "null");
+    assert_covers(
+        &p,
+        "VariableValue wear_suit",
+        is_variable_value,
+        (2, 27),
+        "null",
+    );
 }
 
 #[test]
@@ -429,13 +573,37 @@ fn variable_value_excludes_input_specifier_and_comment() {
 #[test]
 fn variable_value_spanning_lines() {
     let p = parse("/obj/foo\n\tvar/list/l = list(\n\t\t1,\n\t\t2,\n\t)\n");
-    assert_covers(&p, "VariableValue l", is_variable_value, (2, 15), "list(\n\t\t1,\n\t\t2,\n\t)");
+    assert_covers(
+        &p,
+        "VariableValue l",
+        is_variable_value,
+        (2, 15),
+        "list(\n\t\t1,\n\t\t2,\n\t)",
+    );
 }
 
 #[test]
 fn variable_value_of_an_override() {
     let p = parse("/obj/foo\n\tvar/a = 1\n/obj/foo/bar\n\ta = FOO\n");
-    assert_covers(&p, "VariableValue a (override)", is_variable_value, (4, 6), "FOO");
+    assert_covers(
+        &p,
+        "VariableValue a (override)",
+        is_variable_value,
+        (4, 6),
+        "FOO",
+    );
+}
+
+#[test]
+fn variable_value_with_string() {
+    let p = parse("/obj/foo\n\tvar/s = \"hi\"\n");
+    assert_covers(&p, "VariableValue s", is_variable_value, (2, 10), "\"hi\"");
+}
+
+#[test]
+fn variable_value_at_end_of_file_without_newline() {
+    let p = parse("/obj/foo\n\tvar/a = 10");
+    assert_covers(&p, "VariableValue a", is_variable_value, (2, 10), "10");
 }
 
 #[test]
@@ -444,5 +612,46 @@ fn variable_without_value_has_no_value_annotation() {
     assert!(
         !p.annotations.iter().any(|(_, a)| is_variable_value(a)),
         "a declaration without a value should have no VariableValue"
+    );
+}
+
+// ----------------------------------------------------------------------------
+// Macro expansions: every expanded token covers the whole invocation.
+
+#[test]
+fn variable_value_with_constant_macro() {
+    let p = parse("#define FOO 5\n/obj/foo\n\tvar/a = FOO\n");
+    assert_covers(&p, "VariableValue a", is_variable_value, (3, 10), "FOO");
+}
+
+#[test]
+fn variable_value_with_function_macro() {
+    let p = parse("#define ADD(x, y) (x + y)\n/obj/foo\n\tvar/a = ADD(1, 2)\n");
+    assert_covers(
+        &p,
+        "VariableValue a",
+        is_variable_value,
+        (3, 10),
+        "ADD(1, 2)",
+    );
+}
+
+#[test]
+fn variable_value_with_function_macro_name_not_called() {
+    // A function-like macro's name not followed by `(` is passed through, and
+    // so is the token after it, each with its own source span.
+    let p = parse("#define F(x) x\n/obj/foo\n\tvar/a = F + 1\n");
+    assert_covers(&p, "VariableValue a", is_variable_value, (3, 10), "F + 1");
+}
+
+#[test]
+fn proc_definition_ending_in_macro() {
+    let p = parse("#define DONE return 1\n/proc/test()\n\tDONE\n/proc/other()\n\treturn 2\n");
+    assert_covers(
+        &p,
+        "ProcDefinition test",
+        is_proc_definition,
+        (2, 1),
+        "/proc/test()\n\tDONE",
     );
 }

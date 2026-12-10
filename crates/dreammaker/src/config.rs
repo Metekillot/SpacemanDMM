@@ -1,20 +1,19 @@
 //! Configuration file for diagnostics.
 
 use foldhash::HashMap;
-use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use crate::error::Severity;
-use crate::DMError;
+use crate::lexer::{LocationTracker, buffer_file};
+use crate::{DMError, Location};
 
 /// Struct for deserializing from a config TOML
 #[derive(Deserialize, Default, Debug, Clone)]
 #[serde(default)]
 pub struct Config {
-    pub environment: Option<PathBuf>,
+    pub(crate) environment: Option<PathBuf>,
 
     // diagnostic configuration
     display: WarningDisplay,
@@ -22,6 +21,7 @@ pub struct Config {
     pub code_standards: CodeStandards,
 
     // tool-specific configuration
+    pub dreamchecker: DreamChecker,
     pub langserver: Langserver,
     pub dmdoc: DMDoc,
     pub debugger: Debugger,
@@ -33,6 +33,22 @@ pub struct Config {
 pub struct WarningDisplay {
     #[serde(default)]
     error_level: WarningLevel,
+}
+
+/// DreamChecker config options.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(default)]
+pub struct DreamChecker {
+    /// Version of the `SpacemanDMM_should_not_sleep` analysis.
+    pub sleep_analysis_version: u8,
+}
+
+impl Default for DreamChecker {
+    fn default() -> Self {
+        Self {
+            sleep_analysis_version: 3,
+        }
+    }
 }
 
 /// Langserver config options
@@ -114,11 +130,23 @@ impl Config {
     /// Read a config TOML and generate a [`Config`] struct
     ///
     /// [`Config`]: struct.Config.html
-    pub fn read_toml(path: &Path) -> Result<Config, Error> {
-        let mut file = File::open(path)?;
-        let mut config_toml = String::new();
-        file.read_to_string(&mut config_toml)?;
-        Ok(toml::from_str(&config_toml)?)
+    pub fn read_toml(file: crate::FileId, path: &Path) -> Result<Config, DMError> {
+        let config_toml = buffer_file(file, path)?;
+        toml::from_slice(&config_toml).map_err(|e| {
+            DMError::new(
+                match dbg!(&e).span() {
+                    Some(span) => LocationTracker::count_location(file, &config_toml[..span.start])
+                        .add_columns(1),
+                    None => Location {
+                        file,
+                        line: 1,
+                        column: 1,
+                    },
+                },
+                e.message(),
+            )
+            // No `with_cause` since its Display is mostly redundant with ours
+        })
     }
 
     fn config_warninglevel(&self, error: &DMError) -> Option<&WarningLevel> {
@@ -135,10 +163,10 @@ impl Config {
     /// [`None`]: ../../std/option/enum.Option.html#variant.None
     pub fn set_configured_severity(&self, error: DMError) -> Option<DMError> {
         Some(match self.config_warninglevel(&error) {
-            Some(WarningLevel::Error) => error.set_severity(Severity::Error),
-            Some(WarningLevel::Warning) => error.set_severity(Severity::Warning),
-            Some(WarningLevel::Info) => error.set_severity(Severity::Info),
-            Some(WarningLevel::Hint) => error.set_severity(Severity::Hint),
+            Some(WarningLevel::Error) => error.with_severity(Severity::Error),
+            Some(WarningLevel::Warning) => error.with_severity(Severity::Warning),
+            Some(WarningLevel::Info) => error.with_severity(Severity::Info),
+            Some(WarningLevel::Hint) => error.with_severity(Severity::Hint),
             Some(WarningLevel::Disabled) => return None,
             Some(WarningLevel::Unset) | None => error,
         })
@@ -183,40 +211,5 @@ impl PartialEq<Severity> for WarningLevel {
                 | (WarningLevel::Info, Severity::Info)
                 | (WarningLevel::Hint, Severity::Hint)
         )
-    }
-}
-
-/// Config parse error
-#[derive(Debug)]
-pub enum Error {
-    Io(std::io::Error),
-    Toml(toml::de::Error),
-}
-
-impl Error {
-    pub fn line_col(&self) -> Option<(u32, u16)> {
-        match self {
-            Error::Io(_) => None,
-            Error::Toml(toml) => toml.line_col().map(|(l, c)| (l as u32 + 1, c as u16 + 1)),
-        }
-    }
-
-    pub fn into_boxed_error(self) -> Box<dyn std::error::Error + Send + Sync> {
-        match self {
-            Error::Io(err) => Box::new(err),
-            Error::Toml(err) => Box::new(err),
-        }
-    }
-}
-
-impl From<std::io::Error> for Error {
-    fn from(err: std::io::Error) -> Error {
-        Error::Io(err)
-    }
-}
-
-impl From<toml::de::Error> for Error {
-    fn from(err: toml::de::Error) -> Error {
-        Error::Toml(err)
     }
 }

@@ -3,133 +3,230 @@
 
 use std::rc::Rc;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
+use interval_tree::{IntervalTree, RangeInclusive, RangePairIter, range};
+
+use crate::Location;
+use crate::ast::*;
 use crate::docs::DocCollection;
-use interval_tree::{range, IntervalTree, RangeInclusive, RangePairIter};
 
-use super::ast::*;
-use super::Location;
+type Iter<'a> = RangePairIter<'a, Location, Annotation>;
 
-use lsp_types;
-
-pub type Iter<'a> = RangePairIter<'a, Location, Annotation>;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[derive(Debug)]
 pub enum Annotation {
     // contextual information
-    TreeBlock {
-        idents: Vec<Ident>,
-    },
-    TreePath {
-        is_absolute: bool,
-        idents: Vec<Ident>,
-    },
-    TypePath {
-        path: TypePath,
-    },
-    Variable {
-        idents: Vec<Ident>,
-    },
+    TreeBlock(Vec<Ident>),
+    TreePath(bool, Vec<Ident>),
+    TypePath(RelativePath),
+    Variable(Vec<Ident>),
     /// The exact source text of the value assigned in a var definition or
     /// override, without any `as`/`in` input specifier.
-    VariableValue {
-        idents: Vec<Ident>,
-    },
-    ProcHeader {
-        idents: Vec<Ident>,
-        arity: usize,
-    },
-    ProcBody {
-        idents: Vec<Ident>,
-        arity: usize,
-    },
+    VariableValue(Vec<Ident>),
+    ProcHeader(Vec<Ident>, usize),
+    ProcBody(Vec<Ident>, usize),
     /// The exact source text of one proc definition: its header and body,
     /// including the braces of a brace-delimited body.
-    ProcDefinition {
-        idents: Vec<Ident>,
-        arity: usize,
-    },
-    LocalVarScope {
-        var: VarType,
-        ident: Ident,
-    },
+    ProcDefinition(Vec<Ident>, usize),
+    LocalVarScope(VarType, Ident),
 
     // local information about a specific token
-    UnscopedCall {
-        ident: Ident,
-    },
-    UnscopedVar {
-        ident: Ident,
-    },
-    ScopedCall {
-        scope: Vec<Ident>,
-        ident: Ident,
-    },
-    ScopedVar {
-        scope: Vec<Ident>,
-        ident: Ident,
-    },
+    UnscopedCall(Ident),
+    UnscopedVar(Ident),
+    ScopedCall(Vec<Ident>, Ident),
+    ScopedVar(Vec<Ident>, Ident),
+    /// A static var access, e.g. `/type::var`
+    TypePathVar(RelativePath, Ident),
     ParentCall,        // ..
     ReturnVal,         // .
-    InSequence {
-        index: usize,
-    }, // where in TreePath or TypePath is this ident
+    InSequence(usize), // where in TreePath or TypePath is this ident
 
     // a macro is called here, which is defined at this location
-    MacroDefinition {
-        ident: Ident,
-    },
+    MacroDefinition(Ident),
     MacroUse {
         name: String,
         definition_location: Location,
-        #[serde(skip, default)]
         docs: Option<Rc<DocCollection>>,
     },
 
-    Include {
-        path: std::path::PathBuf,
-    },
-    Resource {
-        path: std::path::PathBuf,
-    },
+    Include(std::path::PathBuf),
+    Resource(std::path::PathBuf),
 
     // error annotations, mostly for autocompletion
+    ScopedMissingIdent(Vec<Ident>), // when a . is followed by a non-ident
+    IncompleteTypePath(RelativePath, PathOp),
+    IncompleteTreePath(bool, Vec<Ident>),
+
+    ProcArguments(Vec<Ident>, Ident, usize), // Vec empty for unscoped call
+    /// Which argument of the call to the named proc this is. The proc name
+    /// is kept for automated refactoring through the annotation queries.
+    ProcArgument(Ident, usize),
+}
+
+/// The JSON form of an `Annotation`: tagged by variant name in `"type"`, with
+/// named fields. This is the wire format of the language server's annotation
+/// queries; `MacroUse::docs` is omitted.
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum AnnotationJson<'a> {
+    TreeBlock {
+        idents: &'a [Ident],
+    },
+    TreePath {
+        is_absolute: bool,
+        idents: &'a [Ident],
+    },
+    TypePath {
+        path: &'a RelativePath,
+    },
+    Variable {
+        idents: &'a [Ident],
+    },
+    VariableValue {
+        idents: &'a [Ident],
+    },
+    ProcHeader {
+        idents: &'a [Ident],
+        arity: usize,
+    },
+    ProcBody {
+        idents: &'a [Ident],
+        arity: usize,
+    },
+    ProcDefinition {
+        idents: &'a [Ident],
+        arity: usize,
+    },
+    LocalVarScope {
+        var: &'a VarType,
+        ident: &'a Ident,
+    },
+    UnscopedCall {
+        ident: &'a Ident,
+    },
+    UnscopedVar {
+        ident: &'a Ident,
+    },
+    ScopedCall {
+        scope: &'a [Ident],
+        ident: &'a Ident,
+    },
+    ScopedVar {
+        scope: &'a [Ident],
+        ident: &'a Ident,
+    },
+    TypePathVar {
+        path: &'a RelativePath,
+        ident: &'a Ident,
+    },
+    ParentCall,
+    ReturnVal,
+    InSequence {
+        index: usize,
+    },
+    MacroDefinition {
+        ident: &'a Ident,
+    },
+    MacroUse {
+        name: &'a str,
+        definition_location: Location,
+    },
+    Include {
+        path: &'a std::path::Path,
+    },
+    Resource {
+        path: &'a std::path::Path,
+    },
     ScopedMissingIdent {
-        idents: Vec<Ident>,
-    }, // when a . is followed by a non-ident
+        idents: &'a [Ident],
+    },
     IncompleteTypePath {
-        path: TypePath,
+        path: &'a RelativePath,
         op: PathOp,
     },
     IncompleteTreePath {
         is_absolute: bool,
-        idents: Vec<Ident>,
+        idents: &'a [Ident],
     },
-
     ProcArguments {
-        scope: Vec<Ident>,
-        ident: Ident,
+        scope: &'a [Ident],
+        ident: &'a Ident,
         arity: usize,
-    }, // Vec empty for unscoped call
+    },
     ProcArgument {
-        ident: Ident,
+        ident: &'a Ident,
         index: usize,
-    }, // where in the prog arguments we are
+    },
+}
+
+impl Serialize for Annotation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use AnnotationJson as J;
+        match self {
+            Annotation::TreeBlock(idents) => J::TreeBlock { idents },
+            Annotation::TreePath(is_absolute, idents) => J::TreePath {
+                is_absolute: *is_absolute,
+                idents,
+            },
+            Annotation::TypePath(path) => J::TypePath { path },
+            Annotation::Variable(idents) => J::Variable { idents },
+            Annotation::VariableValue(idents) => J::VariableValue { idents },
+            Annotation::ProcHeader(idents, arity) => J::ProcHeader {
+                idents,
+                arity: *arity,
+            },
+            Annotation::ProcBody(idents, arity) => J::ProcBody {
+                idents,
+                arity: *arity,
+            },
+            Annotation::ProcDefinition(idents, arity) => J::ProcDefinition {
+                idents,
+                arity: *arity,
+            },
+            Annotation::LocalVarScope(var, ident) => J::LocalVarScope { var, ident },
+            Annotation::UnscopedCall(ident) => J::UnscopedCall { ident },
+            Annotation::UnscopedVar(ident) => J::UnscopedVar { ident },
+            Annotation::ScopedCall(scope, ident) => J::ScopedCall { scope, ident },
+            Annotation::ScopedVar(scope, ident) => J::ScopedVar { scope, ident },
+            Annotation::TypePathVar(path, ident) => J::TypePathVar { path, ident },
+            Annotation::ParentCall => J::ParentCall,
+            Annotation::ReturnVal => J::ReturnVal,
+            Annotation::InSequence(index) => J::InSequence { index: *index },
+            Annotation::MacroDefinition(ident) => J::MacroDefinition { ident },
+            Annotation::MacroUse {
+                name,
+                definition_location,
+                docs: _,
+            } => J::MacroUse {
+                name,
+                definition_location: *definition_location,
+            },
+            Annotation::Include(path) => J::Include { path },
+            Annotation::Resource(path) => J::Resource { path },
+            Annotation::ScopedMissingIdent(idents) => J::ScopedMissingIdent { idents },
+            Annotation::IncompleteTypePath(path, op) => J::IncompleteTypePath { path, op: *op },
+            Annotation::IncompleteTreePath(is_absolute, idents) => J::IncompleteTreePath {
+                is_absolute: *is_absolute,
+                idents,
+            },
+            Annotation::ProcArguments(scope, ident, arity) => J::ProcArguments {
+                scope,
+                ident,
+                arity: *arity,
+            },
+            Annotation::ProcArgument(ident, index) => J::ProcArgument {
+                ident,
+                index: *index,
+            },
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Debug)]
 pub struct AnnotationTree {
     tree: IntervalTree<Location, Annotation>,
     len: usize,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(remote = "RangeInclusive")]
-pub struct RangeInclusiveDef<Idx> {
-    pub start: Idx,
-    pub end: Idx,
 }
 
 impl Default for AnnotationTree {

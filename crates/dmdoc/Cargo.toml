@@ -4,19 +4,18 @@ homepage = "https://github.com/SpaceManiac/SpacemanDMM/blob/master/crates/dmdoc/
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 dreammaker = { path = "../dreammaker" }
 pulldown-cmark = "0.9.6"
 walkdir = "2.5.0"
-git2 = { version = "0.20.4", default-features = false }
+git2.workspace = true
 maud = "0.27.0"
 foldhash = "0.2.0"
-
-[dev-dependencies]
-walkdir = "2.5.0"
+clap.workspace = true
+mimalloc.workspace = true
 
 [build-dependencies]
-chrono = "0.4.38"
-git2 = { version = "0.20.4", default-features = false }
-
+chrono.workspace = true
+git2.workspace = true

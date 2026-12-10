@@ -2,26 +2,21 @@ extern crate dreammaker as dm;
 
 use std::path::PathBuf;
 
-use dm::preprocessor::Preprocessor;
-use dm::*;
+use dm::{Context, Parser, Preprocessor};
 
 fn with_test_dme<F: FnOnce(Preprocessor)>(context: &Context, f: F) {
-    let dme = match std::env::var_os("TEST_DME") {
-        Some(dme) => dme,
-        None => {
-            println!("Set TEST_DME to check full pipeline");
-            return;
-        },
+    let Some(dme) = std::env::var_os("TEST_DME") else {
+        println!("Set TEST_DME to check full pipeline");
+        return;
     };
-    f(Preprocessor::new(context, PathBuf::from(dme)).expect("failed to open test file"))
+    f(context.unwrap(Preprocessor::new(context, PathBuf::from(dme))))
 }
 
 #[test]
 fn check_preprocessor() {
     let context = Context::default();
-    with_test_dme(&context, |mut preprocessor| {
-        let mut string = String::new();
-        pretty_print(&mut string, preprocessor.by_ref().map(|t| t.token), true).unwrap();
+    with_test_dme(&context, |preprocessor| {
+        preprocessor.count();
         context.assert_success();
     });
 }
@@ -29,14 +24,8 @@ fn check_preprocessor() {
 #[test]
 fn check_indentor() {
     let context = Context::default();
-    with_test_dme(&context, |mut preprocessor| {
-        let mut string = String::new();
-        pretty_print(
-            &mut string,
-            indents::IndentProcessor::new(&context, &mut preprocessor).map(|t| t.token),
-            true,
-        )
-        .unwrap();
+    with_test_dme(&context, |preprocessor| {
+        dm::IndentProcessor::new(&context, preprocessor).count();
         context.assert_success();
     });
 }
@@ -45,10 +34,7 @@ fn check_indentor() {
 fn check_parser() {
     let context = Context::default();
     with_test_dme(&context, |mut preprocessor| {
-        let mut parser = parser::Parser::new(
-            &context,
-            indents::IndentProcessor::new(&context, &mut preprocessor),
-        );
+        let mut parser = Parser::new(&context, &mut preprocessor);
         parser.enable_procs();
         let _tree = parser.parse_object_tree();
         context.assert_success();

@@ -679,7 +679,7 @@ impl EditorScene {
             ui.menu("Help", || {
                 ui.menu("About SpacemanDMM", || {
                     ui.text(format!(
-                        "{} {}  Copyright (C) 2017-2025  Tad Hardesty",
+                        "{} {}  Copyright (C) 2017-2026  Tad Hardesty",
                         env!("CARGO_PKG_NAME"),
                         env!("CARGO_PKG_VERSION"),
                     ));
@@ -1367,7 +1367,7 @@ impl EditorScene {
             use dreammaker::constants::Constant;
 
             let mut context = dreammaker::Context::default();
-            context.autodetect_config(&path);
+            context.configure_from_dme(&path);
             let objtree = context.parse_environment(&path)?;
 
             let (mut turf, mut area) = ("/turf".to_owned(), "/area".to_owned());
@@ -1667,15 +1667,11 @@ fn file_name(path: &Path) -> Cow<'_, str> {
 fn detect_environment(path: &Path) -> Option<PathBuf> {
     let mut current = path.parent();
     while let Some(dir) = current {
-        let read_dir = match std::fs::read_dir(dir) {
-            Ok(r) => r,
-            Err(_) => return None,
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            return None;
         };
         for entry in read_dir {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => return None,
-            };
+            let Ok(entry) = entry else { return None };
             let path = entry.path();
             if path.extension() == Some("dme".as_ref()) {
                 return Some(path);

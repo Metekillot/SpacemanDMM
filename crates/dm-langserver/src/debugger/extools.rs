@@ -4,11 +4,11 @@ use foldhash::{HashMap, HashMapExt};
 use std::error::Error;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use super::extools_types::*;
 use super::SequenceNumber;
+use super::extools_types::*;
 
 pub const DEFAULT_PORT: u16 = 2448;
 
@@ -272,12 +272,11 @@ impl Extools {
     pub fn line_to_offset(&mut self, proc_ref: &str, override_id: usize, line: i64) -> Option<i64> {
         let bc = self.bytecode(proc_ref, override_id);
         for instr in bc.iter() {
-            if instr.mnemonic == "DBG LINENO" {
-                if let Some(parsed) = parse_lineno(&instr.comment) {
-                    if parsed == line {
-                        return Some(instr.offset);
-                    }
-                }
+            if instr.mnemonic == "DBG LINENO"
+                && let Some(parsed) = parse_lineno(&instr.comment)
+                && parsed == line
+            {
+                return Some(instr.offset);
             }
         }
         None

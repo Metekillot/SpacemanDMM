@@ -213,10 +213,7 @@ mod raw {
     }
 
     pub unsafe fn kill(handle: Handle) -> bool {
-        #![allow(unsafe_code)]
-        unsafe{
-        libc::kill(handle, libc::SIGKILL) != -1
-        }
+        unsafe { libc::kill(handle, libc::SIGKILL) != -1 }
     }
 }
 
@@ -237,6 +234,6 @@ mod raw {
                 uExitCode: std::os::raw::c_uint,
             ) -> std::os::raw::c_int;
         }
-        TerminateProcess(handle, 1) != 0
+        unsafe { TerminateProcess(handle, 1) != 0 }
     }
 }

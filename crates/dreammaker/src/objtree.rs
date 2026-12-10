@@ -5,21 +5,18 @@ use std::fmt;
 use std::mem::size_of;
 use std::ops::Range;
 
+use foldhash::fast::RandomState;
 use get_size::GetSize;
 use get_size_derive::GetSize;
-
-use foldhash::fast::RandomState;
 use indexmap::IndexMap;
 
-use crate::heap_size_of_index_map;
-
-use super::ast::{
-    Block, Expression, Ident, Parameter, PathOp, ProcDeclBuilder, ProcDeclKind, ProcFlags,
-    ProcReturnType, TypePathSegment, VarSuffix, VarType, VarTypeBuilder,
+use crate::ast::{
+    AbsolutePath, Block, Expression, Ident, Parameter, PathOp, ProcDeclBuilder, ProcDeclKind,
+    ProcFlags, ProcReturnType, VarType, VarTypeFlags,
 };
-use super::constants::Constant;
-use super::docs::DocCollection;
-use super::{Context, DMError, Location, Severity};
+use crate::constants::Constant;
+use crate::docs::DocCollection;
+use crate::{Context, DMError, Location, Severity, heap_size_of_index_map};
 
 // ----------------------------------------------------------------------------
 // Symbol IDs
@@ -57,7 +54,7 @@ impl SymbolIdSource {
 // ----------------------------------------------------------------------------
 // Variables
 
-pub type Vars = IndexMap<String, Constant, RandomState>;
+pub type Vars = IndexMap<Ident, Constant, RandomState>;
 
 #[derive(Debug, Clone, GetSize)]
 pub struct VarDeclaration {
@@ -106,11 +103,6 @@ pub struct ProcValue {
     #[get_size(size_fn = heap_size_of_location_range)]
     pub body_range: Option<Range<Location>>,
 }
-impl ProcValue {
-    pub fn update_body_range(&mut self, new_range: Range<Location>) {
-        self.body_range = Some(new_range);
-    }
-}
 
 #[derive(Debug, Default, GetSize)]
 pub struct TypeProc {
@@ -140,11 +132,11 @@ pub struct Type {
     /// Procs and verbs which this type has declarations or overrides for.
     #[get_size(size_fn = heap_size_of_index_map)]
     pub procs: IndexMap<Ident, TypeProc, RandomState>,
-    parent_path: NodeIndex,
-    parent_type: NodeIndex,
+    parent_path: TypeIndex,
+    parent_type: TypeIndex,
     pub docs: DocCollection,
     pub id: SymbolId,
-    children: BTreeMap<Ident, NodeIndex>,
+    children: BTreeMap<Ident, TypeIndex>,
 }
 
 impl Type {
@@ -160,8 +152,8 @@ impl Type {
         &self.path[..self.path_last_slash]
     }
 
-    pub fn parent_type_index(&self) -> Option<NodeIndex> {
-        if self.parent_type == NodeIndex::end() {
+    pub fn parent_type_index(&self) -> Option<TypeIndex> {
+        if self.parent_type == TypeIndex::end() {
             None
         } else {
             Some(self.parent_type)
@@ -213,10 +205,10 @@ impl Type {
     ) -> Option<&'a VarDeclaration> {
         let mut current = Some(self);
         while let Some(ty) = current {
-            if let Some(var) = ty.vars.get(name) {
-                if let Some(ref decl) = var.declaration {
-                    return Some(decl);
-                }
+            if let Some(var) = ty.vars.get(name)
+                && let Some(ref decl) = var.declaration
+            {
+                return Some(decl);
             }
             current = objtree.parent_of(ty);
         }
@@ -240,12 +232,12 @@ pub fn ispath(path: &str, parent: &str) -> bool {
 #[derive(Copy, Clone)]
 pub struct TypeRef<'a> {
     tree: &'a ObjectTree,
-    idx: NodeIndex,
+    idx: TypeIndex,
 }
 
 impl<'a> TypeRef<'a> {
     #[inline]
-    pub(crate) fn new(tree: &'a ObjectTree, idx: NodeIndex) -> TypeRef<'a> {
+    pub(crate) fn new(tree: &'a ObjectTree, idx: TypeIndex) -> TypeRef<'a> {
         TypeRef { tree, idx }
     }
 
@@ -258,7 +250,7 @@ impl<'a> TypeRef<'a> {
         self.tree
     }
 
-    pub fn index(self) -> NodeIndex {
+    pub fn index(self) -> TypeIndex {
         self.idx
     }
 
@@ -275,7 +267,7 @@ impl<'a> TypeRef<'a> {
     pub fn parent_type(&self) -> Option<TypeRef<'a>> {
         let idx = self.parent_type;
         self.tree
-            .graph
+            .types
             .get(idx.index())
             .map(|_| TypeRef::new(self.tree, idx))
     }
@@ -283,11 +275,11 @@ impl<'a> TypeRef<'a> {
     /// Find the parent type of this without returning root.
     pub fn parent_type_without_root(&self) -> Option<TypeRef<'a>> {
         let idx = self.parent_type;
-        if idx == NodeIndex::new(0) {
+        if idx == TypeIndex::new(0) {
             return None;
         }
         self.tree
-            .graph
+            .types
             .get(idx.index())
             .map(|_| TypeRef::new(self.tree, idx))
     }
@@ -304,10 +296,12 @@ impl<'a> TypeRef<'a> {
     }
 
     /// Iterate over all child **paths**.
-    pub fn children<'b>(&'b self) -> impl Iterator<Item = TypeRef<'a>> + 'b {
-        self.children
+    pub fn children(&self) -> impl Iterator<Item = TypeRef<'a>> + 'a {
+        let tree = self.tree;
+        self.get()
+            .children
             .values()
-            .map(move |&idx| TypeRef::new(self.tree, idx))
+            .map(move |&idx| TypeRef::new(tree, idx))
     }
 
     /// Recursively visit this and all child **paths**.
@@ -315,6 +309,24 @@ impl<'a> TypeRef<'a> {
         f(*self);
         for child in self.children() {
             child.recurse(f);
+        }
+    }
+
+    /// Recursively visit this and all child **types**.
+    pub fn recurse_types<F: FnMut(TypeRef<'a>)>(&self, f: &mut F) {
+        f(*self);
+        for child in self.children() {
+            // Exclude children which have a parent_type set to something else.
+            if child.parent_type == self.idx {
+                child.recurse_types(f);
+            }
+        }
+        // Search for all types which have a parent_type set to this type.
+        for &parent_typed_idx in &self.tree.redirected_parent_types {
+            let parent_typed = &self.tree[parent_typed_idx];
+            if parent_typed.parent_type == self.idx {
+                TypeRef::new(self.tree, parent_typed_idx).recurse_types(f);
+            }
         }
     }
 
@@ -328,20 +340,14 @@ impl<'a> TypeRef<'a> {
     }
 
     pub fn iter_parent_types(&self) -> impl Iterator<Item = TypeRef<'a>> {
-        struct ParentTypeIter<'a>(Option<TypeRef<'a>>);
-        impl<'a> Iterator for ParentTypeIter<'a> {
-            type Item = TypeRef<'a>;
-            fn next(&mut self) -> Option<TypeRef<'a>> {
-                match self.0 {
-                    Some(v) => {
-                        self.0 = v.parent_type();
-                        Some(v)
-                    },
-                    None => None,
-                }
-            }
-        }
-        ParentTypeIter(Some(*self))
+        let mut this = Some(*self);
+        std::iter::from_fn(move || match this {
+            Some(v) => {
+                this = v.parent_type();
+                Some(v)
+            },
+            None => None,
+        })
     }
 
     /// Recursively visit this and all parent **paths**.
@@ -388,45 +394,36 @@ impl<'a> TypeRef<'a> {
     }
 
     /// Find another type relative to this type.
-    pub fn navigate_path(
+    pub fn navigate_path<S: AsRef<str>>(
         self,
-        pieces: &[TypePathSegment],
+        pieces: &[(PathOp, S)],
     ) -> Option<NavigatePathResult<'a>> {
-        let mut next = Some(self);
-        if let Some(TypePathSegment { op: PathOp::Slash, .. }) = pieces.first() {
-            next = Some(self.tree.root());
+        let mut current = self;
+        if let Some(&(PathOp::Slash, _)) = pieces.first() {
+            current = self.tree.root();
         }
 
         let mut iter = pieces.iter();
-        while let Some(TypePathSegment { op, ident }) = iter.next() {
-            let name = ident.as_str();
-            if let Some(current) = next {
-                // Check if it's `proc` or `verb` in the path.
-                // Note that this doesn't catch this confusing corner case:
-                //    /proc/foo()
-                //    /proc/bar()
-                //        return .foo
-                // It also doesn't yet handle the difference between `:proc`,
-                // `.proc`, and `/proc`, treating everything as `.proc`.
-                if let Some(kind) = ProcDeclKind::from_name(name) {
-                    if let Some(TypePathSegment { ident: name, .. }) = iter.next() {
-                        if let Some(proc_ref) = current.get_proc(name.as_str()) {
-                            return Some(NavigatePathResult::ProcPath(proc_ref, kind));
-                        } else {
-                            // The proc doesn't exist, so lookup fails.
-                            return None;
-                        }
-                    }
-                    return Some(NavigatePathResult::ProcGroup(current, kind));
+        while let Some(&(op, ref name)) = iter.next() {
+            // Check if it's `proc` or `verb` in the path.
+            // Note that this doesn't catch this confusing corner case:
+            //    /proc/foo()
+            //    /proc/bar()
+            //        return .foo
+            // It also doesn't yet handle the difference between `:proc`,
+            // `.proc`, and `/proc`, treating everything as `.proc`.
+            if let Some(kind) = ProcDeclKind::from_name(name.as_ref()) {
+                if let Some((_, name)) = iter.next() {
+                    let proc_ref = current.get_proc(name.as_ref())?;
+                    return Some(NavigatePathResult::ProcPath(proc_ref, kind));
                 }
-
-                // Otherwise keep navigating as normal.
-                next = current.navigate(*op, name);
-            } else {
-                return None;
+                return Some(NavigatePathResult::ProcGroup(current, kind));
             }
+
+            // Otherwise keep navigating as normal.
+            current = current.navigate(op, name.as_ref())?;
         }
-        next.map(NavigatePathResult::Type)
+        Some(NavigatePathResult::Type(current))
     }
 
     /// Checks whether this type is a subtype of the given type.
@@ -447,8 +444,21 @@ impl<'a> TypeRef<'a> {
     }
 
     #[inline]
-    pub fn get_var_declaration(self, name: &str) -> Option<&'a VarDeclaration> {
-        self.get().get_var_declaration(name, self.tree)
+    pub fn get_var_declaration(self, name: &str) -> Option<VarDeclarationRef<'a>> {
+        let mut current = Some(self);
+        while let Some(ty) = current {
+            if let Some((name, var)) = ty.get().vars.get_key_value(name)
+                && let Some(decl) = &var.declaration
+            {
+                return Some(VarDeclarationRef {
+                    ty,
+                    name,
+                    value: decl,
+                });
+            }
+            current = ty.parent_type();
+        }
+        None
     }
 
     pub fn get_proc(self, name: &str) -> Option<ProcRef<'a>> {
@@ -470,10 +480,10 @@ impl<'a> TypeRef<'a> {
     pub fn get_proc_declaration(self, name: &str) -> Option<&'a ProcDeclaration> {
         let mut current: Option<TypeRef<'a>> = Some(self);
         while let Some(ty) = current {
-            if let Some(proc) = ty.get().procs.get(name) {
-                if let Some(decl) = proc.declaration.as_ref() {
-                    return Some(decl);
-                }
+            if let Some(proc) = ty.get().procs.get(name)
+                && let Some(decl) = proc.declaration.as_ref()
+            {
+                return Some(decl);
             }
             current = ty.parent_type();
         }
@@ -542,7 +552,7 @@ impl<'o> NavigatePathResult<'o> {
         }
     }
 
-    pub fn to_path(self) -> Vec<Ident> {
+    pub fn to_path(self) -> AbsolutePath {
         let mut path: Vec<Ident> = self
             .ty()
             .path
@@ -558,7 +568,7 @@ impl<'o> NavigatePathResult<'o> {
                 path.push(Ident::from_nonstatic(proc.name()));
             },
         }
-        path
+        AbsolutePath::from_iter(path)
     }
 }
 
@@ -621,7 +631,7 @@ impl<'a> ProcRef<'a> {
 
     /// Check whether this proc is indicated to be varargs.
     pub fn is_varargs(self) -> bool {
-        self.parameters.iter().any(|p| p.name == "...")
+        self.parameters.iter().any(|p| p.name == ident!("..."))
     }
 
     /// Get the declaration corresponding to this proc reference.
@@ -631,7 +641,23 @@ impl<'a> ProcRef<'a> {
 
     /// Recursively visit this and all public-facing procs which override it.
     pub fn recurse_children<F: FnMut(ProcRef<'a>)>(self, f: &mut F) {
-        self.ty.recurse(&mut move |ty| {
+        self.ty.recurse_types(&mut move |ty| {
+            if let Some(proc) = ty.get().procs.get(self.name) {
+                f(ProcRef {
+                    ty,
+                    list: &proc.value,
+                    name: self.name,
+                    idx: proc.value.len() - 1,
+                });
+            }
+        });
+    }
+
+    /// Recursively visit all procs which override this one,
+    /// bounded to descendants of `src` (the static type of the receiver at
+    /// the call site) rather than the whole subtree below this proc's type.
+    pub fn recurse_children_within<F: FnMut(ProcRef<'a>)>(self, src: TypeRef<'a>, f: &mut F) {
+        src.recurse_types(&mut move |ty| {
             if let Some(proc) = ty.get().procs.get(self.name) {
                 f(ProcRef {
                     ty,
@@ -691,12 +717,48 @@ impl<'a> std::hash::Hash for ProcRef<'a> {
 }
 
 // ----------------------------------------------------------------------------
+// Var references
+
+#[derive(Clone, Copy)]
+pub struct VarDeclarationRef<'a> {
+    ty: TypeRef<'a>,
+    name: &'a str,
+    value: &'a VarDeclaration,
+}
+
+impl<'a> VarDeclarationRef<'a> {
+    pub fn get(self) -> &'a VarDeclaration {
+        self.value
+    }
+
+    pub fn ty(self) -> TypeRef<'a> {
+        self.ty
+    }
+
+    pub fn name(&self) -> &str {
+        self.name
+    }
+
+    pub fn tree(self) -> &'a ObjectTree {
+        self.ty.tree()
+    }
+}
+
+impl<'a> std::ops::Deref for VarDeclarationRef<'a> {
+    type Target = VarDeclaration;
+    fn deref(&self) -> &VarDeclaration {
+        self.get()
+    }
+}
+
+// ----------------------------------------------------------------------------
 // The object tree itself
 
 #[derive(Debug, Default, GetSize)]
 pub struct ObjectTree {
-    graph: Vec<Type>,
-    types: BTreeMap<String, NodeIndex>,
+    types: Vec<Type>,
+    by_path: BTreeMap<String, TypeIndex>,
+    redirected_parent_types: Vec<TypeIndex>,
 }
 
 impl ObjectTree {
@@ -709,8 +771,8 @@ impl ObjectTree {
     // ------------------------------------------------------------------------
     // Access
 
-    pub fn node_indices(&self) -> impl Iterator<Item = NodeIndex> + use<> {
-        (0..self.graph.len()).map(NodeIndex::new)
+    pub fn node_indices(&self) -> impl Iterator<Item = TypeIndex> + use<> {
+        (0..self.types.len()).map(TypeIndex::new)
     }
 
     pub fn iter_types(&self) -> impl Iterator<Item = TypeRef<'_>> + '_ {
@@ -718,25 +780,25 @@ impl ObjectTree {
     }
 
     pub fn root(&self) -> TypeRef<'_> {
-        TypeRef::new(self, NodeIndex::new(0))
+        TypeRef::new(self, TypeIndex::new(0))
     }
 
     pub fn find(&self, path: &str) -> Option<TypeRef<'_>> {
         if path.is_empty() {
             return Some(self.root());
         }
-        self.types.get(path).map(|&ix| TypeRef::new(self, ix))
+        self.by_path.get(path).map(|&ix| TypeRef::new(self, ix))
     }
 
     pub fn expect(&self, path: &str) -> TypeRef<'_> {
-        match self.types.get(path) {
+        match self.by_path.get(path) {
             Some(&ix) => TypeRef::new(self, ix),
             None => panic!("type not found: {path:?}"),
         }
     }
 
     pub fn parent_of(&self, type_: &Type) -> Option<&Type> {
-        self.graph.get(type_.parent_type.index())
+        self.types.get(type_.parent_type.index())
     }
 
     pub fn type_by_path<I>(&self, path: I) -> Option<TypeRef<'_>>
@@ -753,7 +815,7 @@ impl ObjectTree {
         I: IntoIterator,
         I::Item: AsRef<str>,
     {
-        let mut current = NodeIndex::new(0);
+        let mut current = TypeIndex::new(0);
         let mut first = true;
         'outer: for each in path {
             let each: &str = each.as_ref();
@@ -782,7 +844,7 @@ impl ObjectTree {
 
     /// Drop all code ASTs to attempt to reduce memory usage.
     pub fn drop_code(&mut self) {
-        for node in self.graph.iter_mut() {
+        for node in self.types.iter_mut() {
             for (_, typroc) in node.procs.iter_mut() {
                 for proc in typroc.value.iter_mut() {
                     proc.code = None;
@@ -792,17 +854,17 @@ impl ObjectTree {
     }
 }
 
-impl std::ops::Index<NodeIndex> for ObjectTree {
+impl std::ops::Index<TypeIndex> for ObjectTree {
     type Output = Type;
 
-    fn index(&self, ix: NodeIndex) -> &Type {
-        self.graph.get(ix.index()).expect("node index out of range")
+    fn index(&self, ix: TypeIndex) -> &Type {
+        self.types.get(ix.index()).expect("node index out of range")
     }
 }
 
-impl std::ops::IndexMut<NodeIndex> for ObjectTree {
-    fn index_mut(&mut self, ix: NodeIndex) -> &mut Type {
-        self.graph
+impl std::ops::IndexMut<TypeIndex> for ObjectTree {
+    fn index_mut(&mut self, ix: TypeIndex) -> &mut Type {
+        self.types
             .get_mut(ix.index())
             .expect("node index out of range")
     }
@@ -817,22 +879,23 @@ impl Default for ObjectTreeBuilder {
     fn default() -> Self {
         let mut symbols = SymbolIdSource::new(SymbolIdCategory::ObjectTree);
         let mut tree = ObjectTree {
-            graph: Vec::with_capacity(0x4000),
-            types: Default::default(),
+            types: Vec::with_capacity(0x4000),
+            by_path: Default::default(),
+            redirected_parent_types: Vec::new(),
         };
-        tree.graph.push(Type {
+        tree.types.push(Type {
             path: String::new(),
             path_last_slash: usize::MAX,
-            location: Default::default(),
+            location: Location::UNKNOWN,
             location_specificity: 0,
             vars: Default::default(),
             procs: Default::default(),
-            parent_type: NodeIndex::end(),
+            parent_type: TypeIndex::end(),
             docs: Default::default(),
             id: symbols.allocate(),
 
             children: Default::default(),
-            parent_path: NodeIndex::end(),
+            parent_path: TypeIndex::end(),
         });
         ObjectTreeBuilder {
             inner: tree,
@@ -845,16 +908,16 @@ impl ObjectTreeBuilder {
     // ------------------------------------------------------------------------
     // Parsing
 
-    pub fn get_path(&self, index: NodeIndex) -> &str {
+    pub fn get_path(&self, index: TypeIndex) -> &str {
         &self.inner[index].path
     }
 
-    pub fn extend_docs(&mut self, index: NodeIndex, collection: DocCollection) {
+    pub fn extend_docs(&mut self, index: TypeIndex, collection: DocCollection) {
         self.inner[index].docs.extend(collection)
     }
 
-    pub fn root_index(&self) -> NodeIndex {
-        NodeIndex(0)
+    pub fn root_index(&self) -> TypeIndex {
+        TypeIndex(0)
     }
 
     pub fn register_builtins(&mut self) {
@@ -877,7 +940,7 @@ impl ObjectTreeBuilder {
     }
 
     fn assign_parent_types(&mut self, context: &Context) {
-        for (path, &type_idx) in self.inner.types.iter() {
+        for (path, &type_idx) in self.inner.by_path.iter() {
             let mut location = self.inner[type_idx].location;
             let idx = if path == "/datum"
                 || path == "/list"
@@ -904,10 +967,10 @@ impl ObjectTreeBuilder {
                     }
                 }
 
-                NodeIndex::new(0)
+                TypeIndex::new(0)
             } else {
                 let constant_buf;
-                let mut parent_type_buf;
+                let parent_type_buf;
                 let empty_string;
                 let parent_type = if path == "/atom" {
                     "/datum"
@@ -928,7 +991,7 @@ impl ObjectTreeBuilder {
                         // or pre-evaluated constants (builtins).
                         let constant = if let Some(constant) = var.value.constant.as_ref() {
                             Ok(constant)
-                        } else if let Some(expr) = var.value.expression.clone() {
+                        } else if let Some(expr) = &var.value.expression {
                             match expr.simple_evaluate(location) {
                                 Ok(constant) => {
                                     constant_buf = constant;
@@ -952,11 +1015,7 @@ impl ObjectTreeBuilder {
                                 parent_type = s;
                             },
                             Ok(Constant::Prefab(pop)) if pop.vars.is_empty() => {
-                                parent_type_buf = String::new();
-                                for piece in pop.path.iter() {
-                                    parent_type_buf.push('/');
-                                    parent_type_buf.push_str(piece);
-                                }
+                                parent_type_buf = pop.path.to_string();
                                 parent_type = &parent_type_buf;
                             },
                             Ok(other) => {
@@ -972,19 +1031,23 @@ impl ObjectTreeBuilder {
 
                 if path == "/client" && parent_type.is_empty() {
                     // client has no parent by default, but can be safely reparented to /datum
-                    NodeIndex::new(0)
-                } else if let Some(&idx) = self.inner.types.get(parent_type) {
+                    TypeIndex::new(0)
+                } else if let Some(&idx) = self.inner.by_path.get(parent_type) {
                     idx
                 } else {
                     context.register_error(DMError::new(
                         location,
                         format!("bad parent type for {path}: {parent_type}"),
                     ));
-                    NodeIndex::new(0) // on bad parent_type, fall back to the root
+                    TypeIndex::new(0) // on bad parent_type, fall back to the root
                 }
             };
 
-            self.inner.graph[type_idx.index()].parent_type = idx;
+            let type_ref = &mut self.inner.types[type_idx.index()];
+            type_ref.parent_type = idx;
+            if type_ref.parent_path != idx {
+                self.inner.redirected_parent_types.push(type_idx);
+            }
         }
     }
 
@@ -994,10 +1057,10 @@ impl ObjectTreeBuilder {
     pub(crate) fn subtype_or_add(
         &mut self,
         location: Location,
-        parent: NodeIndex,
+        parent: TypeIndex,
         child: &Ident,
         len: usize,
-    ) -> NodeIndex {
+    ) -> TypeIndex {
         if let Some(&target) = self.inner[parent].children.get(child) {
             let node = &mut self.inner[target];
             if node.location_specificity > len {
@@ -1009,15 +1072,15 @@ impl ObjectTreeBuilder {
 
         // time to add a new child
         let path = format!("{}/{}", self.inner[parent].path, child);
-        let node = NodeIndex::new(self.inner.graph.len());
-        self.inner.graph.push(Type {
+        let node = TypeIndex::new(self.inner.types.len());
+        self.inner.types.push(Type {
             path: path.clone(),
             path_last_slash: self.inner[parent].path.len(),
             vars: Default::default(),
             procs: Default::default(),
             location,
             location_specificity: len,
-            parent_type: NodeIndex::end(),
+            parent_type: TypeIndex::end(),
             docs: Default::default(),
             id: self.symbols.allocate(),
             children: Default::default(),
@@ -1026,13 +1089,13 @@ impl ObjectTreeBuilder {
         self.inner[parent]
             .children
             .insert(Ident::from_nonstatic(child), node);
-        self.inner.types.insert(path, node);
+        self.inner.by_path.insert(path, node);
         node
     }
 
     fn insert_var(
         &mut self,
-        ty: NodeIndex,
+        ty: TypeIndex,
         name: &Ident,
         value: VarValue,
         declaration: Option<VarDeclaration>,
@@ -1053,7 +1116,7 @@ impl ObjectTreeBuilder {
 
     pub(crate) fn declare_var(
         &mut self,
-        ty: NodeIndex,
+        ty: TypeIndex,
         name: &Ident,
         location: Location,
         docs: DocCollection,
@@ -1081,7 +1144,7 @@ impl ObjectTreeBuilder {
 
     pub(crate) fn override_var(
         &mut self,
-        ty: NodeIndex,
+        ty: TypeIndex,
         name: &Ident,
         location: Location,
         docs: DocCollection,
@@ -1106,11 +1169,10 @@ impl ObjectTreeBuilder {
         location: Location,
         mut path: I,
         len: usize,
-    ) -> Result<(NodeIndex, Ident), DMError> {
-        let mut current = NodeIndex::new(0);
-        let mut last = match path.next() {
-            Some(name) => name,
-            None => return Err(DMError::new(location, "cannot register root path")),
+    ) -> Result<(TypeIndex, Ident), DMError> {
+        let mut current = TypeIndex::new(0);
+        let Some(mut last) = path.next() else {
+            return Err(DMError::new(location, "cannot register root path"));
         };
         if is_decl(&last) {
             return Ok((current, last));
@@ -1126,96 +1188,13 @@ impl ObjectTreeBuilder {
         Ok((current, last))
     }
 
-    fn register_var<I>(
-        &mut self,
-        location: Location,
-        parent: NodeIndex,
-        mut prev: Ident,
-        mut rest: I,
-        comment: DocCollection,
-        suffix: VarSuffix,
-    ) -> Result<Option<&mut TypeVar>, DMError>
-    where
-        I: Iterator<Item = Ident>,
-    {
-        use super::ast::VarTypeFlags;
-        let mut is_declaration = false;
-        let mut flags = VarTypeFlags::default();
-
-        if is_var_decl(&prev) {
-            is_declaration = true;
-            prev = match rest.next() {
-                Some(name) => name,
-                None => return Ok(None), // var{} block, children will be real vars
-            };
-            while let Some(flag) = VarTypeFlags::from_name(&prev) {
-                if let Some(name) = rest.next() {
-                    flags |= flag;
-                    prev = name;
-                } else {
-                    return Ok(None); // var/const{} block, children will be real vars
-                }
-            }
-        } else if is_proc_decl(&prev) {
-            return Err(DMError::new(location, "proc looks like a var"));
-        }
-
-        let mut type_path = Vec::new();
-        for each in rest {
-            type_path.push(prev.clone());
-            prev = each;
-        }
-        let mut var_type = VarTypeBuilder {
-            flags,
-            type_path,
-            input_type: None,
-        };
-        var_type.suffix(&suffix);
-
-        let symbols = &mut self.symbols;
-        let node = &mut self.inner.graph[parent.index()];
-        // TODO: warn and merge docs for repeats
-        Ok(Some(node.vars.entry(prev.clone()).or_insert_with(|| {
-            TypeVar {
-                value: VarValue {
-                    location,
-                    expression: suffix.into_initializer(),
-                    constant: None,
-                    being_evaluated: false,
-                    docs: comment,
-                },
-                declaration: if is_declaration {
-                    Some(VarDeclaration {
-                        var_type: var_type.build(),
-                        location,
-                        id: symbols.allocate(),
-                    })
-                } else {
-                    None
-                },
-            }
-        })))
-    }
-    pub fn update_proc_body_range(
-        &mut self,
-        node: NodeIndex,
-        name: &Ident,
-        new_range: Range<Location>,
-        idx: usize,
-    ) {
-        let node = &mut self.inner.graph[node.index()];
-        node.procs
-            .entry(name.clone())
-            .and_modify(|e| e.value[idx].body_range = Some(new_range));
-    }
-
     // It's fine.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn register_proc(
         &mut self,
         context: &Context,
         location: Location,
-        parent: NodeIndex,
+        parent: TypeIndex,
         name: &Ident,
         declaration: Option<ProcDeclBuilder>,
         parameters: Vec<Parameter>,
@@ -1223,7 +1202,7 @@ impl ObjectTreeBuilder {
         code: Option<Block>,
         body_range: Option<Range<Location>>,
     ) -> Result<(usize, &mut ProcValue), DMError> {
-        let node = &mut self.inner.graph[parent.index()];
+        let node = &mut self.inner.types[parent.index()];
         let proc = node.procs.entry(name.clone()).or_insert_with(|| TypeProc {
             value: Vec::with_capacity(1),
             declaration: None,
@@ -1271,7 +1250,7 @@ impl ObjectTreeBuilder {
                     proc.value[0].location,
                     format!("override of {}/{} precedes definition", node.path, name),
                 )
-                .set_severity(Severity::Hint)
+                .with_severity(Severity::Hint)
                 .with_errortype("override_precedes_definition")
                 .with_note(
                     location,
@@ -1289,28 +1268,14 @@ impl ObjectTreeBuilder {
     }
 
     pub(crate) fn add_builtin_type(&mut self, elems: &[&'static str]) -> &mut Type {
-        self.add_type(
-            Location::builtins(),
-            elems.iter().copied().map(Ident::from_static),
-            elems.len() + 1,
-            Default::default(),
-        )
-        .unwrap()
-    }
-
-    // an entry which may be anything depending on the path
-    fn add_type<I: Iterator<Item = Ident>>(
-        &mut self,
-        location: Location,
-        mut path: I,
-        len: usize,
-        comment: DocCollection,
-    ) -> Result<&mut Type, DMError> {
-        let (parent, child) = self.get_from_path(location, &mut path, len)?;
+        let location = Location::BUILTINS;
+        let len = elems.len() + 1;
+        let (parent, child) = self
+            .get_from_path(location, elems.iter().copied().map(Ident::from_static), len)
+            .unwrap();
         assert!(!is_var_decl(&child) && !is_proc_decl(&child));
         let idx = self.subtype_or_add(location, parent, &child, len);
-        self.inner[idx].docs.extend(comment);
-        Ok(&mut self.inner[idx])
+        &mut self.inner[idx]
     }
 
     pub(crate) fn add_builtin_var(
@@ -1318,28 +1283,63 @@ impl ObjectTreeBuilder {
         elems: &[&'static str],
         value: Option<Constant>,
     ) -> &mut VarValue {
-        let location = Location::builtins();
+        let location = Location::BUILTINS;
         let mut path = elems.iter().copied().map(Ident::from_static);
         let len = elems.len() + 1;
 
-        let (parent, initial) = self.get_from_path(location, &mut path, len).unwrap();
-        if let Some(type_var) = self
-            .register_var(
-                location,
-                parent,
-                initial,
-                path,
-                Default::default(),
-                Default::default(),
-            )
-            .unwrap()
-        {
-            type_var.value.location = location;
-            type_var.value.constant = value;
-            &mut type_var.value
-        } else {
-            panic!("var must have a name")
+        let (ty, mut prev) = self.get_from_path(location, &mut path, len).unwrap();
+        let mut is_declaration = false;
+        let mut flags = VarTypeFlags::default();
+        if is_var_decl(&prev) {
+            is_declaration = true;
+            prev = match path.next() {
+                Some(name) => name,
+                None => panic!("var must have a name"),
+            };
+            while let Some(flag) = VarTypeFlags::from_ident(&prev) {
+                if let Some(name) = path.next() {
+                    flags |= flag;
+                    prev = name;
+                } else {
+                    panic!("var must have a name");
+                }
+            }
+        } else if is_proc_decl(&prev) {
+            panic!("proc looks like a var");
         }
+        let mut type_path = Vec::with_capacity(path.len());
+        for each in path {
+            type_path.push(prev);
+            prev = each;
+        }
+        let type_var = self.inner.types[ty.index()]
+            .vars
+            .entry(prev.clone())
+            .or_insert_with(|| TypeVar {
+                value: VarValue {
+                    location,
+                    expression: None,
+                    constant: None,
+                    being_evaluated: false,
+                    docs: Default::default(),
+                },
+                declaration: if is_declaration {
+                    Some(VarDeclaration {
+                        var_type: VarType {
+                            flags,
+                            type_path: AbsolutePath::from_iter(type_path),
+                            input_type: Default::default(),
+                        },
+                        location,
+                        id: self.symbols.allocate(),
+                    })
+                } else {
+                    None
+                },
+            });
+        type_var.value.location = location;
+        type_var.value.constant = value;
+        &mut type_var.value
     }
 
     pub(crate) fn add_builtin_proc(
@@ -1347,44 +1347,25 @@ impl ObjectTreeBuilder {
         elems: &[&'static str],
         params: &[&'static str],
     ) -> &mut ProcValue {
-        self.add_proc(
-            &Default::default(),
-            Location::builtins(),
-            elems.iter().copied().map(Ident::from_static),
-            elems.len() + 1,
-            params
-                .iter()
-                .copied()
-                .map(|param| Parameter {
-                    // NB: not intering proc arguments yet...
-                    name: Ident::from(param),
-                    ..Default::default()
-                })
-                .collect(),
-            None,
-            None,
-        )
-        .unwrap()
-        .1
-    }
-
-    // an entry which is definitely a proc because an argument list is specified
-    #[allow(clippy::too_many_arguments)]
-    fn add_proc<I: Iterator<Item = Ident>>(
-        &mut self,
-        context: &Context,
-        location: Location,
-        mut path: I,
-        len: usize,
-        parameters: Vec<Parameter>,
-        code: Option<Block>,
-        body_range: Option<Range<Location>>,
-    ) -> Result<(usize, &mut ProcValue), DMError> {
-        let (parent, mut proc_name) = self.get_from_path(location, &mut path, len)?;
+        let location = Location::BUILTINS;
+        let mut path = elems.iter().copied().map(Ident::from_static);
+        let len = elems.len() + 1;
+        let parameters = params
+            .iter()
+            .copied()
+            .map(|param| Parameter {
+                var_type: Default::default(),
+                name: Ident::from_static(param),
+                default: None,
+                in_list: None,
+                location: Location::BUILTINS,
+            })
+            .collect();
+        let (parent, mut proc_name) = self.get_from_path(location, &mut path, len).unwrap();
         let mut declaration = None;
         if let Some(kind) = ProcDeclKind::from_name(&proc_name) {
             let mut next_entry = path.next();
-            let flags = ProcFlags::from_name(next_entry.as_ref().map_or("", Ident::as_str));
+            let flags = ProcFlags::from_ident(next_entry.as_ref().map_or("", Ident::as_str));
             if flags.is_some() {
                 // did something? take another step
                 next_entry = path.next();
@@ -1392,29 +1373,27 @@ impl ObjectTreeBuilder {
             declaration = Some(ProcDeclBuilder::new(kind, flags));
             proc_name = match next_entry {
                 Some(name) => name,
-                None => return Err(DMError::new(location, "proc must have a name")),
+                None => panic!("proc must have a name"),
             };
         } else if is_var_decl(&proc_name) {
-            return Err(DMError::new(location, "var looks like a proc"));
+            panic!("var looks like a proc");
         }
         if let Some(other) = path.next() {
-            return Err(DMError::new(
-                location,
-                format!("proc name must be a single identifier (spurious {other:?})"),
-            ));
+            panic!("proc name must be a single identifier (spurious {other:?})");
         }
-
         self.register_proc(
-            context,
+            &Default::default(),
             location,
             parent,
             &proc_name,
             declaration,
             parameters,
             ProcReturnType::default(),
-            code,
-            body_range,
+            None,
+            None,
         )
+        .unwrap()
+        .1
     }
 }
 
@@ -1435,12 +1414,12 @@ fn is_decl(s: &str) -> bool {
 
 /// Node identifier.
 #[derive(Copy, Clone, Default, PartialEq, PartialOrd, Eq, Ord, Hash, Debug)]
-pub struct NodeIndex(u32);
+pub struct TypeIndex(u32);
 
-impl NodeIndex {
+impl TypeIndex {
     #[inline]
     pub fn new(x: usize) -> Self {
-        NodeIndex(x as u32)
+        TypeIndex(x as u32)
     }
 
     #[inline]
@@ -1450,8 +1429,8 @@ impl NodeIndex {
 
     #[inline]
     pub fn end() -> Self {
-        NodeIndex(u32::MAX)
+        TypeIndex(u32::MAX)
     }
 }
 
-impl GetSize for NodeIndex {}
+impl GetSize for TypeIndex {}

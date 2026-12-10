@@ -2,7 +2,6 @@
 //!
 //! * https://microsoft.github.io/debug-adapter-protocol/
 // In BYOND references 0xAA_BBBBBB, A is the the type and B is the instance ID.
-#![allow(clippy::unusual_byte_groupings)]
 
 macro_rules! output {
     (in $seq:expr, $fmt:expr) => {
@@ -39,10 +38,10 @@ mod launched;
 
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use std::error::Error;
-use std::sync::{atomic, Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic};
 
-use dm::objtree::ObjectTree;
 use dm::FileId;
+use dm::objtree::ObjectTree;
 use dreammaker::config::DebugEngine;
 
 use auxtools::Auxtools;
@@ -80,50 +79,38 @@ pub fn start_server(
     Ok((port, handle))
 }
 
-pub fn debugger_main<I: Iterator<Item = String>>(mut args: I) {
-    eprintln!("acting as debug adapter");
-    let mut dreamseeker_exe = None;
+/// Act as a debug server instead of a language server.
+#[derive(clap::Args, Debug)]
+pub struct DebuggerCli {
+    #[arg(long = "dreamseeker-exe")]
+    dreamseeker_exe: String,
+}
 
-    while let Some(arg) = args.next() {
-        if arg == "--dreamseeker-exe" {
-            dreamseeker_exe = Some(
-                args.next()
-                    .expect("must specify a value for --dreamseeker-exe"),
-            );
-        } else {
-            panic!("unknown argument {arg:?}");
-        }
-    }
-
-    let dreamseeker_exe =
-        dreamseeker_exe.expect("must provide argument `--dreamseeker-exe path/to/dreamseeker.exe`");
-    eprintln!("dreamseeker: {dreamseeker_exe}");
+pub fn debugger_main(args: &DebuggerCli) {
+    eprintln!("\nacting as debug adapter");
+    eprintln!("dreamseeker: {}", args.dreamseeker_exe);
 
     // This isn't the preferred way to run the DAP server so it's okay for it
     // to be kind of sloppy.
-    let environment = dm::detect_environment_default()
-        .expect("detect .dme error")
-        .expect("did not detect a .dme");
     let mut ctx = dm::Context::default();
-    ctx.autodetect_config(&environment);
-    let mut pp = dm::preprocessor::Preprocessor::new(&ctx, environment).unwrap();
+    let environment = ctx.configure_cli(".");
+    let mut pp = ctx.unwrap(dm::Preprocessor::new(&ctx, environment));
     let objtree = {
-        let mut parser =
-            dm::parser::Parser::new(&ctx, dm::indents::IndentProcessor::new(&ctx, &mut pp));
+        let mut parser = dm::Parser::new(&ctx, &mut pp);
         parser.enable_procs();
         Arc::new(parser.parse_object_tree())
     };
 
     let db = DebugDatabaseBuilder {
         root_dir: Default::default(),
-        files: ctx.clone_file_list(),
+        files: ctx.files().clone(),
         objtree,
         extools_dll: None,
         debug_server_dll: None,
     };
     let mut debugger = Debugger::new(
         ctx.config().debugger.engine,
-        dreamseeker_exe,
+        args.dreamseeker_exe.clone(),
         None,
         db,
         Box::new(std::io::stdout()),
@@ -206,15 +193,15 @@ fn get_proc<'o>(
     }
     let typename = bits.join("/");
 
-    if let Some(ty) = objtree.find(&typename) {
-        if let Some(ty_proc) = ty.get().procs.get(procname) {
-            // Don't consider (most) builtins against the override_id count.
-            return ty_proc
-                .value
-                .iter()
-                .skip_while(|pv| pv.location.is_builtins() && !STDDEF_PROCS.contains(&proc_ref))
-                .nth(override_id);
-        }
+    if let Some(ty) = objtree.find(&typename)
+        && let Some(ty_proc) = ty.get().procs.get(procname)
+    {
+        // Don't consider (most) builtins against the override_id count.
+        return ty_proc
+            .value
+            .iter()
+            .skip_while(|pv| pv.location.is_builtins() && !STDDEF_PROCS.contains(&proc_ref))
+            .nth(override_id);
     }
     None
 }
@@ -828,7 +815,7 @@ impl Debugger {
         &mut self,
         params: P<SetFunctionBreakpoints>,
     ) -> R<SetFunctionBreakpoints> {
-        let file_id = FileId::default();
+        let file_id = FileId::UNKNOWN;
 
         let inputs = params.breakpoints;
         let mut breakpoints = Vec::new();
@@ -982,20 +969,20 @@ impl Debugger {
                     if let Some(proc) = self.db.get_proc(&ex_frame.proc, ex_frame.override_id) {
                         if proc.location.is_builtins() {
                             // `stddef.dm` proc.
-                            if let Some(stddef_dm_info) = self.stddef_dm_info.as_ref() {
-                                if let Some(proc) = get_proc(
+                            if let Some(stddef_dm_info) = self.stddef_dm_info.as_ref()
+                                && let Some(proc) = get_proc(
                                     &stddef_dm_info.objtree,
                                     &ex_frame.proc,
                                     ex_frame.override_id,
-                                ) {
-                                    dap_frame.source = Some(Source {
-                                        name: Some("stddef.dm".to_owned()),
-                                        sourceReference: Some(STDDEF_SOURCE_REFERENCE),
-                                        ..Default::default()
-                                    });
-                                    dap_frame.line = i64::from(proc.location.line);
-                                    //dap_frame.column = i64::from(proc.location.column);
-                                }
+                                )
+                            {
+                                dap_frame.source = Some(Source {
+                                    name: Some("stddef.dm".to_owned()),
+                                    sourceReference: Some(STDDEF_SOURCE_REFERENCE),
+                                    ..Default::default()
+                                });
+                                dap_frame.line = i64::from(proc.location.line);
+                                //dap_frame.column = i64::from(proc.location.column);
                             }
                         } else {
                             // Normal proc.
@@ -1067,20 +1054,20 @@ impl Debugger {
                     {
                         if proc.location.is_builtins() {
                             // `stddef.dm` proc.
-                            if let Some(stddef_dm_info) = self.stddef_dm_info.as_ref() {
-                                if let Some(proc) = get_proc(
+                            if let Some(stddef_dm_info) = self.stddef_dm_info.as_ref()
+                                && let Some(proc) = get_proc(
                                     &stddef_dm_info.objtree,
                                     &aux_proc.path,
                                     aux_proc.override_id as usize,
-                                ) {
-                                    dap_frame.source = Some(Source {
-                                        name: Some("stddef.dm".to_owned()),
-                                        sourceReference: Some(STDDEF_SOURCE_REFERENCE),
-                                        ..Default::default()
-                                    });
-                                    dap_frame.line = i64::from(proc.location.line);
-                                    //dap_frame.column = i64::from(proc.location.column);
-                                }
+                                )
+                            {
+                                dap_frame.source = Some(Source {
+                                    name: Some("stddef.dm".to_owned()),
+                                    sourceReference: Some(STDDEF_SOURCE_REFERENCE),
+                                    ..Default::default()
+                                });
+                                dap_frame.line = i64::from(proc.location.line);
+                                //dap_frame.column = i64::from(proc.location.column);
                             }
                         } else {
                             // Normal proc.
@@ -1129,7 +1116,9 @@ impl Debugger {
                 let frame_no = frame_id / threads.len();
 
                 let Some(frame) = threads[&thread_id].call_stack.get(frame_no) else {
-                    return Err(Box::new(GenericError2(format!("Stack frame out of range: {frameId} (thread {thread_id}, depth {frame_no})"))));
+                    return Err(Box::new(GenericError2(format!(
+                        "Stack frame out of range: {frameId} (thread {thread_id}, depth {frame_no})"
+                    ))));
                 };
 
                 Ok(ScopesResponse {
@@ -1505,10 +1494,10 @@ impl Debugger {
 
     fn Source(&mut self, params: P<Source>) -> R<Source> {
         let mut source_reference = params.sourceReference;
-        if let Some(source) = params.source {
-            if let Some(reference) = source.sourceReference {
-                source_reference = reference;
-            }
+        if let Some(source) = params.source
+            && let Some(reference) = source.sourceReference
+        {
+            source_reference = reference;
         }
 
         if source_reference != STDDEF_SOURCE_REFERENCE {
@@ -1781,9 +1770,8 @@ struct StddefDmInfo {
 impl StddefDmInfo {
     fn new(text: String) -> StddefDmInfo {
         let context = dm::Context::default();
-        let pp = dm::preprocessor::Preprocessor::from_buffer(&context, "stddef.dm".into(), &text);
-        let parser =
-            dm::parser::Parser::new(&context, dm::indents::IndentProcessor::new(&context, pp));
+        let pp = dm::Preprocessor::from_buffer(&context, "stddef.dm".into(), &text);
+        let parser = dm::Parser::new(&context, pp);
         let objtree = parser.parse_object_tree_without_builtins();
         StddefDmInfo { text, objtree }
     }

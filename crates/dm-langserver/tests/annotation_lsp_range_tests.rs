@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// A dm-langserver process with a workspace containing one `.dme`.
 struct Server {
@@ -27,10 +27,8 @@ struct Server {
 
 impl Server {
     fn start(test_name: &str, dme_source: &str) -> Server {
-        let dir = std::env::temp_dir().join(format!(
-            "dm_langserver_{test_name}_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("dm_langserver_{test_name}_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let dme = dir.join("test.dme");
         std::fs::write(&dme, dme_source).unwrap();
@@ -53,7 +51,9 @@ impl Server {
             dir,
         };
 
-        let root = url::Url::from_directory_path(&server.dir).unwrap().to_string();
+        let root = url::Url::from_directory_path(&server.dir)
+            .unwrap()
+            .to_string();
         server.request(
             "initialize",
             json!({ "processId": null, "rootUri": root, "capabilities": {} }),
@@ -143,9 +143,18 @@ fn range_of(annotations: &[Value], annotation_type: &str, ident: &str) -> ((u64,
         .iter()
         .filter(|a| a["annotation"]["type"] == annotation_type && a["annotation"]["ident"] == ident)
         .collect();
-    assert_eq!(found.len(), 1, "expected one {annotation_type} {ident:?} in {annotations:#?}");
+    assert_eq!(
+        found.len(),
+        1,
+        "expected one {annotation_type} {ident:?} in {annotations:#?}"
+    );
     let range = &found[0]["range"]["range"];
-    let pos = |p: &Value| (p["line"].as_u64().unwrap(), p["character"].as_u64().unwrap());
+    let pos = |p: &Value| {
+        (
+            p["line"].as_u64().unwrap(),
+            p["character"].as_u64().unwrap(),
+        )
+    };
     (pos(&range["start"]), pos(&range["end"]))
 }
 
@@ -280,12 +289,18 @@ fn macro_definition_locations_are_lsp_locations() {
             .unwrap_or_else(|| panic!("no MacroUse in {annotations:#?}"));
         let def = &macro_use["definition_location"];
         assert_eq!(def["uri"], dme_url, "{def:#}");
-        assert_eq!(def["range"]["start"]["line"], 0, "the #define is on LSP line 0: {def:#}");
+        assert_eq!(
+            def["range"]["start"]["line"], 0,
+            "the #define is on LSP line 0: {def:#}"
+        );
     };
 
     // Through the object tree query...
     let ty = query_object_tree(&mut server, "/obj/foo", false, true);
-    let annotations = var(&ty, "a")["annotations"].as_array().cloned().unwrap_or_default();
+    let annotations = var(&ty, "a")["annotations"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     check(&annotations, &server.dme_url);
     let mut raw = Vec::new();
     raw_locations(&ty, &mut raw);
@@ -309,11 +324,18 @@ fn object_tree_source_is_the_text_as_written() {
     );
     // A var's source is only the value it assigns.
     assert_eq!(var(&ty, "a")["source"], "1 + 2");
-    assert!(var(&ty, "b").get("source").is_none(), "`var/b` assigns no value: {:#}", var(&ty, "b"));
+    assert!(
+        var(&ty, "b").get("source").is_none(),
+        "`var/b` assigns no value: {:#}",
+        var(&ty, "b")
+    );
     let bar = ty["procs"]
         .as_array()
         .and_then(|p| p.iter().find(|p| p["name"] == "bar"))
         .unwrap_or_else(|| panic!("no proc bar in {ty:#}"));
     assert_eq!(bar["source"], "proc/bar(x)\n\t\treturn x + 1");
-    assert!(var(&ty, "a").get("annotations").is_none(), "annotations were not requested");
+    assert!(
+        var(&ty, "a").get("annotations").is_none(),
+        "annotations were not requested"
+    );
 }

@@ -3,6 +3,7 @@ name = "dm-langserver"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 url = "2.5.2"
@@ -20,13 +21,18 @@ libc = "0.2.161"
 regex = "1.11.1"
 lazy_static = "1.5"
 foldhash = "0.2.0"
+clap = { workspace = true, features = ["string"] }
+mimalloc.workspace = true
+libmimalloc-sys.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }
 
 [build-dependencies]
-chrono = "0.4.38"
-git2 = { version = "0.20.4", default-features = false }
+chrono.workspace = true
+git2.workspace = true
 sha256 = { version = "1.5.0", default-features = false }
-ureq = "2.10.1"
+ureq = "3.3.0"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(auxtools_bundle)', 'cfg(extools_bundle)'] }
-

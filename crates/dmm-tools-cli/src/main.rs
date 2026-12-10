@@ -13,97 +13,49 @@ extern crate serde_derive;
 extern crate dmm_tools;
 extern crate dreammaker as dm;
 
-use foldhash::{HashMap, HashMapExt, HashSet};
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::process::ExitCode;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use clap::{Parser, Subcommand};
-use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
-
 use dm::objtree::ObjectTree;
 use dmm_tools::*;
+use foldhash::{HashMap, HashMapExt, HashSet};
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
+
+fn main() -> ExitCode {
+    DmmToolsCli::parse().run()
+}
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // ----------------------------------------------------------------------------
-// Main driver
-
-fn main() {
-    let opt = Opt::parse();
-    let mut context = Context::default();
-    context
-        .dm_context
-        .set_print_severity(Some(dm::Severity::Error));
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(opt.jobs)
-        .build_global()
-        .expect("failed to initialize thread pool");
-    context.parallel = opt.jobs != 1;
-
-    run(&opt, &opt.command, &mut context);
-
-    std::process::exit(context.exit_status.into_inner() as i32);
-}
-
-#[derive(Default)]
-struct Context {
-    dm_context: dm::Context,
-    objtree: ObjectTree,
-    icon_cache: IconCache,
-    exit_status: AtomicIsize,
-    parallel: bool,
-}
-
-impl Context {
-    fn objtree(&mut self, opt: &Opt) {
-        let environment = match opt.environment {
-            Some(ref env) => env.into(),
-            None => match dm::detect_environment_default() {
-                Ok(Some(found)) => found,
-                _ => dm::DEFAULT_ENV.into(),
-            },
-        };
-        eprintln!("parsing {}", environment.display());
-
-        if let Some(parent) = environment.parent() {
-            self.icon_cache.set_icons_root(parent);
-        }
-
-        self.dm_context.autodetect_config(&environment);
-        let pp = match dm::preprocessor::Preprocessor::new(&self.dm_context, environment) {
-            Ok(pp) => pp,
-            Err(e) => {
-                eprintln!("i/o error opening environment:\n{e}");
-                std::process::exit(1);
-            },
-        };
-        let indents = dm::indents::IndentProcessor::new(&self.dm_context, pp);
-        let parser = dm::parser::Parser::new(&self.dm_context, indents);
-        self.objtree = parser.parse_object_tree();
-    }
-}
+// CLI driver
 
 #[derive(Parser, Debug)]
 #[command(
     name="dmm-tools",
-    version=concat!(
-        env!("CARGO_PKG_VERSION"), "\n",
-        include_str!(concat!(env!("OUT_DIR"), "/build-info.txt"))
-    ),
-    author="Copyright (C) 2017-2025  Tad Hardesty",
-    about="This program comes with ABSOLUTELY NO WARRANTY. This is free software,
+    version=env!("CARGO_PKG_VERSION"),
+    long_version=concat!(
+        env!("CARGO_PKG_VERSION"), "  Copyright (C) 2017-2026  Tad Hardesty", "\n",
+        "This program comes with ABSOLUTELY NO WARRANTY. This is free software,
 and you are welcome to redistribute it under the conditions of the GNU
-General Public License version 3.",
+General Public License version 3.", "\n",
+        "\n",
+        include_str!(concat!(env!("OUT_DIR"), "/build-info.txt")),
+    ),
 )]
-struct Opt {
-    /// The environment file to operate under.
-    #[arg(short = 'e', long = "env")]
-    environment: Option<String>,
-
-    #[arg(short = 'v', long = "verbose")]
-    #[allow(dead_code)]
-    verbose: bool,
+struct DmmToolsCli {
+    /// The environment to load, usually a `.dme` file.
+    ///
+    /// May also point to a `SpacemanDMM.toml` or to a directory containing
+    /// a `.dme` file or a `SpacemanDMM.toml`.
+    #[arg(short = 'e', long = "env", default_value = ".")]
+    environment: PathBuf,
 
     /// Set the number of threads to be used for parallel execution when
     /// possible. A value of 0 will select automatically, and 1 will be serial.
@@ -113,9 +65,6 @@ struct Opt {
     #[command(subcommand)]
     command: Command,
 }
-
-// ----------------------------------------------------------------------------
-// Subcommands
 
 #[derive(Subcommand, Debug)]
 enum Command {
@@ -130,7 +79,7 @@ enum Command {
     #[command(name = "minimap")]
     Minimap {
         /// The output directory.
-        #[arg(short = 'o', default_value = "data/minimaps")]
+        #[arg(short = 'o', long = "output", default_value = "data/minimaps")]
         output: String,
 
         /// Set the minimum x,y or x,y,z coordinate to act upon (1-indexed, inclusive).
@@ -177,8 +126,56 @@ enum Command {
     RenderMany,
 }
 
-fn run(opt: &Opt, command: &Command, context: &mut Context) {
-    match *command {
+// ----------------------------------------------------------------------------
+// Execution
+
+impl DmmToolsCli {
+    pub fn run(&self) -> ExitCode {
+        let mut context = Context::default();
+        context
+            .dm_context
+            .set_print_severity(Some(dm::Severity::Error));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(self.jobs)
+            .build_global()
+            .expect("failed to initialize thread pool");
+        context.parallel = self.jobs != 1;
+
+        run(self, &mut context);
+
+        ExitCode::from(u8::try_from(context.exit_status.into_inner()).unwrap_or(u8::MAX))
+    }
+}
+
+#[derive(Default)]
+struct Context {
+    dm_context: dm::Context,
+    objtree: ObjectTree,
+    icon_cache: IconCache,
+    exit_status: AtomicUsize,
+    parallel: bool,
+}
+
+impl Context {
+    fn objtree(&mut self, opt: &DmmToolsCli) {
+        let environment = self.dm_context.configure_cli(&opt.environment);
+
+        eprintln!("parsing {}", environment.display());
+
+        if let Some(parent) = environment.parent() {
+            self.icon_cache.set_icons_root(parent);
+        }
+
+        let pp = self
+            .dm_context
+            .unwrap(dm::Preprocessor::new(&self.dm_context, environment));
+        let parser = dm::Parser::new(&self.dm_context, pp);
+        self.objtree = parser.parse_object_tree();
+    }
+}
+
+fn run(opt: &DmmToolsCli, context: &mut Context) {
+    match opt.command {
         // --------------------------------------------------------------------
         Command::ListPasses { json } => {
             if json {
@@ -306,6 +303,7 @@ fn run(opt: &Opt, command: &Command, context: &mut Context) {
                         render_passes,
                         errors: &errors,
                         bump: &bump,
+                        print_errors: true,
                     };
                     let image = minimap::generate(minimap_context, icon_cache).unwrap();
                     if let Err(e) = std::fs::create_dir_all(output) {
@@ -469,16 +467,8 @@ impl std::str::FromStr for CoordArg {
             .map(|x| x.parse())
             .collect::<Result<Vec<_>, std::num::ParseIntError>>()
         {
-            Ok(ref vec) if vec.len() == 2 => Ok(CoordArg {
-                x: vec[0],
-                y: vec[1],
-                z: 0,
-            }),
-            Ok(ref vec) if vec.len() == 3 => Ok(CoordArg {
-                x: vec[0],
-                y: vec[1],
-                z: vec[2],
-            }),
+            Ok(vec) if let [x, y] = vec[..] => Ok(CoordArg { x, y, z: 0 }),
+            Ok(vec) if let [x, y, z] = vec[..] => Ok(CoordArg { x, y, z }),
             Ok(_) => Err("must specify 2 or 3 coordinates".into()),
             Err(e) => Err(e.to_string()),
         }
@@ -650,12 +640,13 @@ fn render_many(context: &Context, command: RenderManyCommand) -> RenderManyComma
                         render_passes,
                         errors: &errors,
                         bump: &bump,
+                        print_errors: true,
                     };
                     let image = minimap::generate(minimap_context, icon_cache).unwrap(); // TODO: error handling
 
                     // Write it to file.
                     let filename =
-                        PathBuf::from(format!("{}_z{}_chunk{}.png", stem, chunk.z, chunk_idx,));
+                        PathBuf::from(format!("{}_z{}_chunk{}.png", stem, chunk.z, chunk_idx));
                     eprintln!("{}/{}: save {}", file_idx, chunk_idx, filename.display());
                     let outfile = output_directory.join(&filename);
                     image.to_file(&outfile).unwrap(); // TODO: error handling

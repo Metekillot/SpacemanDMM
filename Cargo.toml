@@ -1,22 +1,33 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/builtins-proc-macro",
     "crates/dap-types",
     "crates/dm-langserver",
     "crates/dmdoc",
+    "crates/dmi",
     "crates/dmm-tools",
     "crates/dmm-tools-cli",
     "crates/dreamchecker",
     "crates/dreammaker",
+    "crates/dreammaker-macros",
     "crates/interval-tree",
     #"crates/spaceman-dmm",
+    "crates/zoo",
 ]
 
 [workspace.package]
-version = "1.11.0"
+version = "1.12.0"
 authors = ["Tad Hardesty <tad@platymuus.com>"]
 edition = "2024"
+rust-version = "1.95"
+
+[workspace.dependencies]
+chrono = "0.4.38"
+clap = { version = "4.5.20", features = ["derive"] }
+git2 = { version = "0.21.0", default-features = false }
+mimalloc = { version = "0.1.52", features = ["v2"] }
+libmimalloc-sys = { version = "0.1.49", features = ["extended", "v2"] }
+toml = { version = "1.1.4", features = ["fast_hash"] }
 
 [profile.dev]
 opt-level = 1
@@ -24,4 +35,3 @@ opt-level = 1
 [profile.release]
 lto = true
 codegen-units = 1
-

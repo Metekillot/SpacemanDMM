@@ -42,30 +42,18 @@ impl UnaryOp {
     /// Prepare to display this unary operator around (to the left or right of)
     /// its operand.
     pub fn around<T: fmt::Display + ?Sized>(self, expr: &'_ T) -> impl fmt::Display + '_ {
-        /// A formatting wrapper created by `UnaryOp::around`.
-        struct Around<'a, T: 'a + ?Sized> {
-            op: UnaryOp,
-            expr: &'a T,
-        }
-
-        impl<'a, T: fmt::Display + ?Sized> fmt::Display for Around<'a, T> {
-            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                use self::UnaryOp::*;
-                match self.op {
-                    Neg => write!(f, "-{}", self.expr),
-                    Not => write!(f, "!{}", self.expr),
-                    BitNot => write!(f, "~{}", self.expr),
-                    PreIncr => write!(f, "++{}", self.expr),
-                    PostIncr => write!(f, "{}++", self.expr),
-                    PreDecr => write!(f, "--{}", self.expr),
-                    PostDecr => write!(f, "{}--", self.expr),
-                    Reference => write!(f, "&{}", self.expr),
-                    Dereference => write!(f, "*{}", self.expr),
-                }
-            }
-        }
-
-        Around { op: self, expr }
+        use self::UnaryOp::*;
+        fmt::from_fn(move |f| match self {
+            Neg => write!(f, "-{}", expr),
+            Not => write!(f, "!{}", expr),
+            BitNot => write!(f, "~{}", expr),
+            PreIncr => write!(f, "++{}", expr),
+            PostIncr => write!(f, "{}++", expr),
+            PreDecr => write!(f, "--{}", expr),
+            PostDecr => write!(f, "{}--", expr),
+            Reference => write!(f, "&{}", expr),
+            Dereference => write!(f, "*{}", expr),
+        })
     }
 
     /// Get a human-readable name for this unary operator. May be ambiguous.
@@ -309,12 +297,12 @@ impl fmt::Display for PropertyAccessKind {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, GetSize)]
 pub enum ProcReturnType {
     InputType(InputType),
-    TypePath(Vec<Ident>),
+    TypePath(AbsolutePath),
 }
 
 impl ProcReturnType {
     pub fn is_empty(&self) -> bool {
-        matches!(self, ProcReturnType::InputType(InputType { bits: 0 }))
+        matches!(self, ProcReturnType::InputType(i) if i.is_empty())
     }
 }
 
@@ -399,15 +387,18 @@ impl fmt::Display for ProcDeclKind {
 }
 
 bitflags! {
-    #[derive(Default, GetSize)]
+    #[derive(Default, Debug, Clone, PartialEq, Eq, Copy, Hash)]
+    #[repr(transparent)]
     pub struct ProcFlags: u8 {
         // DM flags
         const FINAL = 1 << 0;
     }
 }
 
+impl GetSize for ProcFlags {}
+
 impl ProcFlags {
-    pub fn from_name(name: &str) -> Option<ProcFlags> {
+    pub fn from_ident(name: &str) -> Option<ProcFlags> {
         match name {
             // DM flags
             "final" => Some(ProcFlags::FINAL),
@@ -421,23 +412,15 @@ impl ProcFlags {
         self.contains(ProcFlags::FINAL)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &'static str> {
-        struct ProcFlagsIter(ProcFlags);
-
-        impl Iterator for ProcFlagsIter {
-            type Item = &'static str;
-
-            fn next(&mut self) -> Option<Self::Item> {
-                if self.0.is_final() {
-                    self.0 &= !ProcFlags::FINAL;
-                    Some("final")
-                } else {
-                    None
-                }
+    pub fn iter_idents(mut self) -> impl Iterator<Item = Ident> {
+        std::iter::from_fn(move || {
+            if self.is_final() {
+                self &= !ProcFlags::FINAL;
+                Some(ident!("final"))
+            } else {
+                None
             }
-        }
-
-        ProcFlagsIter(*self)
+        })
     }
 }
 
@@ -489,8 +472,8 @@ impl<'de> Deserialize<'de> for VarTypeFlags {
             }
         }
         Ok(flags)
-    }}
-
+    }
+}
 
 // ----------------------------------------------------------------------------
 // Bitflags
@@ -544,7 +527,8 @@ macro_rules! type_table {
 
 type_table! {
     /// A type specifier for verb arguments and input() calls.
-    #[derive(GetSize)]
+    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[repr(transparent)]
     pub struct InputType;
 
     // These values can be known with an invocation such as:
@@ -566,8 +550,8 @@ type_table! {
     "command_text", COMMAND_TEXT, 1 << 16;
     "color",        COLOR,        1 << 17;
     // Non-primitive combinations that are still valid as(X) calls:
-    "movable",      MOVABLE,      Self::OBJ.bits | Self::MOB.bits;
-    "atom",         ATOM,         Self::AREA.bits | Self::TURF.bits | Self::OBJ.bits | Self::MOB.bits;
+    "movable",      MOVABLE,      Self::OBJ.bits() | Self::MOB.bits();
+    "atom",         ATOM,         Self::AREA.bits() | Self::TURF.bits() | Self::OBJ.bits() | Self::MOB.bits();
     // Placeholder value for `as list` that's technically only legal as a proc return type, but whatever.
     "list",         LIST,         1 << 31;
 }
@@ -577,6 +561,8 @@ impl Default for InputType {
         Self::empty()
     }
 }
+
+impl GetSize for InputType {}
 
 impl InputType {
     /// Get a typepath that approximates this input type, if possible.
@@ -606,7 +592,8 @@ impl InputType {
 }
 
 bitflags! {
-    #[derive(Default, GetSize)]
+    #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[repr(transparent)]
     pub struct VarTypeFlags: u8 {
         // DM flags
         const STATIC = 1 << 0;
@@ -619,8 +606,10 @@ bitflags! {
     }
 }
 
+impl GetSize for VarTypeFlags {}
+
 impl VarTypeFlags {
-    pub fn from_name(name: &str) -> Option<VarTypeFlags> {
+    pub fn from_ident(name: &str) -> Option<VarTypeFlags> {
         match name {
             // DM flags
             "global" | "static" => Some(VarTypeFlags::STATIC),
@@ -677,38 +666,30 @@ impl VarTypeFlags {
         !self.intersects(VarTypeFlags::CONST | VarTypeFlags::STATIC | VarTypeFlags::PROTECTED)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &'static str> {
-        struct VarTypeFlagsIter(VarTypeFlags);
-
-        impl Iterator for VarTypeFlagsIter {
-            type Item = &'static str;
-
-            fn next(&mut self) -> Option<Self::Item> {
-                if self.0.is_static() {
-                    self.0 &= !VarTypeFlags::STATIC;
-                    Some("static")
-                } else if self.0.is_const() {
-                    self.0 &= !VarTypeFlags::CONST;
-                    Some("const")
-                } else if self.0.is_tmp() {
-                    self.0 &= !VarTypeFlags::TMP;
-                    Some("tmp")
-                } else if self.0.is_final() {
-                    self.0 &= !VarTypeFlags::FINAL;
-                    Some("final")
-                } else if self.0.is_private() {
-                    self.0 &= !VarTypeFlags::PRIVATE;
-                    Some("SpacemanDMM_private")
-                } else if self.0.is_protected() {
-                    self.0 &= !VarTypeFlags::PROTECTED;
-                    Some("SpacemanDMM_protected")
-                } else {
-                    None
-                }
+    pub fn iter_idents(mut self) -> impl Iterator<Item = Ident> {
+        std::iter::from_fn(move || {
+            if self.is_static() {
+                self &= !VarTypeFlags::STATIC;
+                Some(ident!("static"))
+            } else if self.is_const() {
+                self &= !VarTypeFlags::CONST;
+                Some(ident!("const"))
+            } else if self.is_tmp() {
+                self &= !VarTypeFlags::TMP;
+                Some(ident!("tmp"))
+            } else if self.is_final() {
+                self &= !VarTypeFlags::FINAL;
+                Some(ident!("final"))
+            } else if self.is_private() {
+                self &= !VarTypeFlags::PRIVATE;
+                Some(ident!("SpacemanDMM_private"))
+            } else if self.is_protected() {
+                self &= !VarTypeFlags::PROTECTED;
+                Some(ident!("SpacemanDMM_protected"))
+            } else {
+                None
             }
-        }
-
-        VarTypeFlagsIter(*self)
+        })
     }
 }
 
@@ -741,7 +722,7 @@ impl fmt::Display for VarTypeFlags {
 
 // Ident2 is an opaque type which promises a limited interface.
 // Its implementation can be modified as Cow/interning strategy changes.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ident {
     inner: Cow<'static, str>,
 }
@@ -777,15 +758,27 @@ impl<'de> Deserialize<'de> for InputType {
             if let Ok(f) = InputType::from_str(part) {
                 flags |= f;
             } else {
-                return Err(serde::de::Error::custom(format!("invalid InputType flag: {}", part)));
+                return Err(serde::de::Error::custom(format!(
+                    "invalid InputType flag: {}",
+                    part
+                )));
             }
         }
         Ok(flags)
     }
 }
 
+impl Default for Ident {
+    fn default() -> Self {
+        Ident::EMPTY
+    }
+}
 
 impl Ident {
+    const EMPTY: Ident = Ident {
+        inner: Cow::const_str(""),
+    };
+
     pub fn from_nonstatic(str: &str) -> Self {
         if let Some(i) = intern_static(str) {
             Ident {
@@ -798,13 +791,24 @@ impl Ident {
         }
     }
 
-    pub(crate) fn from_static(str: &'static str) -> Self {
-        debug_assert!(
-            intern_static(str).is_some(),
-            "Missing from STATIC_IDENTS: {:?}",
-            str
-        );
-        Ident { inner: str.into() }
+    pub fn from_nonstatic_cow(str: std::borrow::Cow<str>) -> Self {
+        if let Some(i) = intern_static(&str) {
+            Ident {
+                inner: Cow::borrowed(i),
+            }
+        } else {
+            Ident {
+                inner: Cow::owned(str.into_owned()),
+            }
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub const fn from_static(str: &'static str) -> Self {
+        Ident {
+            inner: Cow::const_str(str),
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -833,30 +837,6 @@ impl Borrow<str> for Ident {
     }
 }
 
-impl PartialEq<str> for Ident {
-    fn eq(&self, other: &str) -> bool {
-        &*self.inner == other
-    }
-}
-
-impl<'a> PartialEq<&'a str> for Ident {
-    fn eq(&self, other: &&'a str) -> bool {
-        &*self.inner == *other
-    }
-}
-
-impl PartialEq<Ident> for str {
-    fn eq(&self, other: &Ident) -> bool {
-        &*other.inner == self
-    }
-}
-
-impl PartialEq<Ident> for &str {
-    fn eq(&self, other: &Ident) -> bool {
-        &*other.inner == *self
-    }
-}
-
 impl From<&'static str> for Ident {
     fn from(v: &'static str) -> Self {
         Ident {
@@ -879,9 +859,28 @@ impl From<String> for Ident {
     }
 }
 
+impl From<std::borrow::Cow<'static, str>> for Ident {
+    fn from(value: std::borrow::Cow<'static, str>) -> Self {
+        match (intern_static(&value), value) {
+            (Some(i), _) => Ident {
+                inner: Cow::borrowed(i),
+            },
+            (None, std::borrow::Cow::Borrowed(b)) => Ident {
+                inner: Cow::borrowed(b),
+            },
+            (None, std::borrow::Cow::Owned(o)) => Ident {
+                inner: Cow::owned(o),
+            },
+        }
+    }
+}
+
 impl From<ProcDeclKind> for Ident {
     fn from(value: ProcDeclKind) -> Self {
-        Ident::from_static(value.name())
+        match value {
+            ProcDeclKind::Proc => ident!("proc"),
+            ProcDeclKind::Verb => ident!("verb"),
+        }
     }
 }
 
@@ -933,22 +932,75 @@ impl<T> Spanned<T> {
     pub fn new(location: Location, elem: T) -> Spanned<T> {
         Spanned { location, elem }
     }
+
+    pub fn invalid(elem: T) -> Spanned<T> {
+        Spanned {
+            location: Location::UNKNOWN,
+            elem,
+        }
+    }
 }
 
 /// An absolute tree path like `/ident/ident`.
-pub type TreePath = Box<[Ident]>;
+#[derive(Default, Debug, Clone, PartialEq, Eq, Hash, GetSize)]
+pub struct AbsolutePath(Box<[Ident]>);
 
-pub fn treepath_from_str(str: &str) -> TreePath {
-    str.split('/')
-        .filter(|elem| !elem.is_empty())
-        .map(Ident::from_nonstatic)
-        .collect::<TreePath>()
+impl<'a> From<&'a str> for AbsolutePath {
+    fn from(value: &'a str) -> Self {
+        value
+            .split('/')
+            .filter(|elem| !elem.is_empty())
+            .map(Ident::from_nonstatic)
+            .collect::<AbsolutePath>()
+    }
 }
 
-pub struct FormatTreePath<'a, T>(pub &'a [T]);
+impl FromIterator<Ident> for AbsolutePath {
+    fn from_iter<T: IntoIterator<Item = Ident>>(iter: T) -> Self {
+        Self(FromIterator::from_iter(iter))
+    }
+}
 
-impl<'a, T: fmt::Display> fmt::Display for FormatTreePath<'a, T> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+impl AbsolutePath {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[Ident] {
+        &self.0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Ident> {
+        self.0.iter()
+    }
+
+    pub fn display<T: fmt::Display>(bits: &[T]) -> impl fmt::Display + '_ {
+        fmt::from_fn(move |f| {
+            for each in bits.iter() {
+                write!(f, "/{each}")?;
+            }
+            Ok(())
+        })
+    }
+}
+
+// Serialized as an array of strings, the shape `TreePath = Box<[Ident]>` had.
+impl Serialize for AbsolutePath {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for AbsolutePath {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Vec::<Ident>::deserialize(deserializer)?
+            .into_iter()
+            .collect())
+    }
+}
+
+impl fmt::Display for AbsolutePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for each in self.0.iter() {
             write!(f, "/{each}")?;
         }
@@ -957,21 +1009,87 @@ impl<'a, T: fmt::Display> fmt::Display for FormatTreePath<'a, T> {
 }
 
 /// A series of identifiers separated by path operators.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, GetSize)]
-pub struct TypePathSegment {
-    pub op: PathOp,
-    pub ident: Ident,
+#[derive(Default, Debug, Clone, PartialEq, Eq, Hash, GetSize)]
+pub struct RelativePath(Vec<(PathOp, Ident)>);
+
+impl RelativePath {
+    pub fn single(op: PathOp, ident: Ident) -> RelativePath {
+        RelativePath(vec![(op, ident)])
+    }
+
+    pub fn nameof(&self) -> Option<&str> {
+        Some(self.0.last()?.1.as_str())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn as_slice(&self) -> &[(PathOp, Ident)] {
+        &self.0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(PathOp, Ident)> {
+        self.0.iter()
+    }
+
+    pub fn push(&mut self, value: (PathOp, Ident)) {
+        self.0.push(value);
+    }
+
+    pub fn display(bits: &[(PathOp, Ident)]) -> impl fmt::Display + '_ {
+        fmt::from_fn(move |f| {
+            for each in bits.iter() {
+                write!(f, "{}{}", each.0, each.1)?;
+            }
+            Ok(())
+        })
+    }
 }
-pub type TypePath = Vec<TypePathSegment>;
 
-pub struct FormatTypePath<'a>(pub &'a [TypePathSegment]);
-
-impl<'a> fmt::Display for FormatTypePath<'a> {
+impl fmt::Display for RelativePath {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         for each in self.0.iter() {
-            write!(f, "{}{}", each.op, each.ident)?;
+            write!(f, "{}{}", each.0, each.1)?;
         }
         Ok(())
+    }
+}
+
+// Serialized as `[{"op": "Slash", "ident": "obj"}, ...]`, the shape the
+// language server's JSON output has always used for type paths.
+#[derive(Serialize)]
+struct RelativePathSegmentRef<'a> {
+    op: PathOp,
+    ident: &'a Ident,
+}
+
+#[derive(Deserialize)]
+struct RelativePathSegment {
+    op: PathOp,
+    ident: Ident,
+}
+
+impl Serialize for RelativePath {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            self.0
+                .iter()
+                .map(|(op, ident)| RelativePathSegmentRef { op: *op, ident }),
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for RelativePath {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let segments = Vec::<RelativePathSegment>::deserialize(deserializer)?;
+        Ok(RelativePath(
+            segments.into_iter().map(|s| (s.op, s.ident)).collect(),
+        ))
     }
 }
 
@@ -981,12 +1099,22 @@ impl<'a> fmt::Display for FormatTypePath<'a> {
 /// A typepath optionally followed by a set of variables.
 #[derive(Clone, PartialEq, Debug, GetSize, Serialize)]
 pub struct Prefab {
-    pub path: TypePath,
+    pub path: RelativePath,
     pub vars: Box<[(Ident, Expression)]>,
 }
 
-impl From<TypePath> for Prefab {
-    fn from(path: TypePath) -> Self {
+impl Prefab {
+    fn nameof(&self) -> Option<&str> {
+        if self.vars.is_empty() {
+            self.path.nameof()
+        } else {
+            None
+        }
+    }
+}
+
+impl From<RelativePath> for Prefab {
+    fn from(path: RelativePath) -> Self {
         Prefab {
             path,
             vars: Default::default(),
@@ -1065,15 +1193,11 @@ impl Expression {
         }
     }
 
-    /// If this expression consists of a single term, return it.
-    pub fn into_term(self) -> Option<Term> {
+    pub(crate) fn into_ident(self) -> Option<Ident> {
         match self {
-            Expression::Base { term, follow } => {
-                if follow.is_empty() {
-                    Some(term.elem)
-                } else {
-                    None
-                }
+            Expression::Base { term, follow } if follow.is_empty() => match term.elem {
+                Term::Ident(i) => Some(i),
+                _ => None,
             },
             _ => None,
         }
@@ -1171,7 +1295,7 @@ impl From<Term> for Expression {
         match term {
             Term::Expr(expr) => *expr,
             term => Expression::Base {
-                term: Box::new(Spanned::new(Default::default(), term)),
+                term: Box::new(Spanned::invalid(term)),
                 follow: Default::default(),
             },
         }
@@ -1192,7 +1316,7 @@ pub enum Term {
     /// An identifier.
     Ident(Ident),
     /// A string literal.
-    String(String),
+    String(Ident),
     /// A resource literal.
     Resource(String),
     /// An `as()` call, with an input type. Undocumented.
@@ -1201,10 +1325,10 @@ pub enum Term {
     __PROC__,
     /// A reference to the current proc/scope's type
     __TYPE__,
-    /// If rhs of an assignment op, this is a reference to the lhs var's type
-    /// If we're used as the second arg of an istype then it's the implied type of the first arg
-    /// Second case takes precedence over the first, but we don't properly implement because it would be impossible to
-    /// Tell. You can't DO anything to the __IMPLIED_TYPE__ so we don't really need to care about it
+    /// If rhs of an assignment op, this is a reference to the lhs var's type.
+    /// If we're used as the second arg of an istype then it's the implied type of the first arg.
+    /// Second case takes precedence over the first, but we don't properly implement because it would be impossible to tell.
+    /// You can't DO anything to the `__IMPLIED_TYPE__` so we don't really need to care about it.
     __IMPLIED_TYPE__,
 
     // Non-function calls with recursive contents -----------------------------
@@ -1213,7 +1337,7 @@ pub enum Term {
     /// A prefab literal (path + vars).
     Prefab(Box<Prefab>),
     /// An interpolated string, alternating string/expr/string/expr.
-    InterpString(Ident, Box<[(Option<Expression>, Box<str>)]>),
+    InterpString(Ident, Box<[(Option<Expression>, Ident)]>),
 
     // Function calls with recursive contents ---------------------------------
     /// An unscoped function call.
@@ -1312,23 +1436,23 @@ impl Term {
     }
 
     pub fn valid_for_range(&self, other: &Term, step: Option<&Expression>) -> Option<bool> {
-        if let Term::Int(i) = *self {
-            if let Term::Int(o) = *other {
-                // edge case
-                if i == 0 && o == 0 {
-                    return Some(false);
-                }
-                if let Some(stepexp) = step {
-                    if let Some(stepterm) = stepexp.as_term() {
-                        if let Term::Int(_s) = stepterm {
-                            return Some(true);
-                        }
-                    } else {
+        if let Term::Int(i) = *self
+            && let Term::Int(o) = *other
+        {
+            // edge case
+            if i == 0 && o == 0 {
+                return Some(false);
+            }
+            if let Some(stepexp) = step {
+                if let Some(stepterm) = stepexp.as_term() {
+                    if let Term::Int(_s) = stepterm {
                         return Some(true);
                     }
+                } else {
+                    return Some(true);
                 }
-                return Some(i <= o);
             }
+            return Some(i <= o);
         }
         None
     }
@@ -1337,16 +1461,16 @@ impl Term {
         match self {
             Term::Expr(e) => e.nameof(),
             Term::Ident(i) => Some(i),
-            Term::Prefab(fab) if fab.vars.is_empty() => Some(&fab.path.last()?.ident),
+            Term::Prefab(fab) => fab.nameof(),
             Term::GlobalIdent(i) => Some(i),
             _ => None,
         }
     }
 
-    pub fn as_kwarg_key(&self) -> Option<&str> {
+    pub fn as_kwarg_key(&self) -> Option<&Ident> {
         match self {
-            Term::Ident(i) => Some(i.as_str()),
-            Term::String(s) => Some(s.as_str()),
+            Term::Ident(i) => Some(i),
+            Term::String(s) => Some(s),
             _ => None,
         }
     }
@@ -1355,15 +1479,9 @@ impl Term {
 impl From<Expression> for Term {
     fn from(expr: Expression) -> Term {
         match expr {
-            Expression::Base { term, follow } => {
-                if follow.is_empty() {
-                    match term.elem {
-                        Term::Expr(expr) => Term::from(*expr),
-                        other => other,
-                    }
-                } else {
-                    Term::Expr(Box::new(Expression::Base { term, follow }))
-                }
+            Expression::Base { term, follow } if follow.is_empty() => match term.elem {
+                Term::Expr(expr) => Term::from(*expr),
+                other => other,
             },
             other => Term::Expr(Box::new(other)),
         }
@@ -1424,12 +1542,11 @@ impl From<Field> for Follow {
 }
 
 /// A parameter declaration in the header of a proc.
-#[derive(Debug, Clone, PartialEq, Default, GetSize, Serialize)]
+#[derive(Debug, Clone, PartialEq, GetSize, Serialize)]
 pub struct Parameter {
     pub var_type: VarType,
     pub name: Ident,
     pub default: Option<Expression>,
-    pub input_type: Option<InputType>,
     pub in_list: Option<Expression>,
     pub location: Location,
 }
@@ -1437,8 +1554,8 @@ pub struct Parameter {
 impl fmt::Display for Parameter {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
         write!(fmt, "{}{}", self.var_type, self.name)?;
-        if let Some(input_type) = self.input_type {
-            write!(fmt, " as {input_type}")?;
+        if !self.var_type.input_type.is_empty() {
+            write!(fmt, " as {}", self.var_type.input_type)?;
         }
         Ok(())
     }
@@ -1448,7 +1565,7 @@ impl fmt::Display for Parameter {
 #[derive(Debug, Clone, PartialEq, Default, GetSize, Serialize, Deserialize)]
 pub struct VarType {
     pub flags: VarTypeFlags,
-    pub type_path: TreePath,
+    pub type_path: AbsolutePath,
     pub input_type: InputType,
 }
 
@@ -1499,7 +1616,7 @@ impl VarTypeBuilder {
     pub fn build(self) -> VarType {
         VarType {
             flags: self.flags,
-            type_path: self.type_path.into_boxed_slice(),
+            type_path: AbsolutePath::from_iter(self.type_path),
             input_type: self.input_type.unwrap_or_default(),
         }
     }
@@ -1511,7 +1628,7 @@ impl FromIterator<Ident> for VarTypeBuilder {
         let type_path = iter
             .into_iter()
             .skip_while(|p| {
-                if let Some(flag) = VarTypeFlags::from_name(p) {
+                if let Some(flag) = VarTypeFlags::from_ident(p) {
                     flags |= flag;
                     true
                 } else {
@@ -1547,10 +1664,10 @@ impl VarSuffix {
             None
         } else {
             Some(Expression::from(Term::NewPrefab {
-                prefab: Box::new(Prefab::from(vec![TypePathSegment {
-                    op: PathOp::Slash,
-                    ident: ident!("list"),
-                }])),
+                prefab: Box::new(Prefab::from(RelativePath::single(
+                    PathOp::Slash,
+                    ident!("list"),
+                ))),
                 args: Some(args.into_boxed_slice()),
             }))
         }
@@ -1570,7 +1687,7 @@ pub enum Statement {
     Return(Option<Expression>),
     Throw(Expression),
     While {
-        condition: Expression,
+        condition: Box<Spanned<Expression>>,
         block: Block,
     },
     DoWhile {
@@ -1611,7 +1728,7 @@ pub enum Statement {
     },
     TryCatch {
         try_block: Block,
-        catch_params: Box<[TreePath]>,
+        catch_params: Box<[AbsolutePath]>,
         catch_block: Block,
     },
     Continue(Option<Ident>),
@@ -1716,9 +1833,26 @@ pub static VALID_FILTER_FLAGS: phf::Map<&'static str, (&str, bool, bool, &[&str]
     "wave" => ("flags", false, true, &[ "WAVE_SIDEWAYS", "WAVE_BOUNDED" ]),
 };
 
+#[test]
+fn types_and_flags_interned() {
+    for (&k, &list) in VALID_FILTER_TYPES.entries() {
+        assert!(intern_static(k).is_some(), "static strings missing {k:?}");
+        for &v in list {
+            assert!(intern_static(v).is_some(), "static strings missing {v:?}");
+        }
+    }
+    for (&k, &(f, _, _, list)) in VALID_FILTER_FLAGS.entries() {
+        assert!(intern_static(k).is_some(), "static strings missing {k:?}");
+        assert!(intern_static(f).is_some(), "static strings missing {f:?}");
+        for v in list {
+            assert!(intern_static(v).is_some(), "static strings missing {v:?}");
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Guard against sizeof regression.
-const _: [(); 0 - !(std::mem::size_of::<Ident>() <= 16) as usize] = [];
-const _: [(); 0 - !(std::mem::size_of::<Statement>() <= 56) as usize] = [];
-const _: [(); 0 - !(std::mem::size_of::<Expression>() <= 32) as usize] = [];
-const _: [(); 0 - !(std::mem::size_of::<Term>() <= 40) as usize] = [];
+const _: () = assert!(std::mem::size_of::<Ident>() <= 16);
+const _: () = assert!(std::mem::size_of::<Statement>() <= 56);
+const _: () = assert!(std::mem::size_of::<Expression>() <= 32);
+const _: () = assert!(std::mem::size_of::<Term>() <= 40);

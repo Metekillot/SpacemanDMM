@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use dm::ast::{InputType, ProcReturnType};
-use maud::{display, html, Markup, PreEscaped, Render, DOCTYPE};
+use maud::{DOCTYPE, Markup, PreEscaped, Render, display, html};
 
-use crate::{markdown::DocBlock, Environment, Index, IndexTree, ModuleArgs, ModuleItem, Type};
+use crate::{Environment, Index, IndexTree, ModuleArgs, ModuleItem, Type, markdown::DocBlock};
 
 pub(crate) fn base(
     env: &Environment,
@@ -481,11 +481,9 @@ pub(crate) fn dm_type(ty: &Type) -> Markup {
                                     "/"
                                 }
                                 (param.name)
-                                @if let Some(input_type) = param.input_type {
-                                    @if !input_type.is_empty() {
-                                        span class="as" { " as " }
-                                        (render_input_type(env, input_type))
-                                    }
+                                @if !param.input_type.is_empty() {
+                                    span class="as" { " as " }
+                                    (render_input_type(env, param.input_type))
                                 }
                             }
                             ") "
@@ -496,7 +494,7 @@ pub(crate) fn dm_type(ty: &Type) -> Markup {
                                 },
                                 Some(ProcReturnType::TypePath(p)) => {
                                     span class="as" { " as " }
-                                    (env.linkify_type_array(p))
+                                    (env.linkify_type_array(p.as_slice()))
                                 },
                                 _ => {},
                             }

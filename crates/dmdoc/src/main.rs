@@ -5,27 +5,29 @@ extern crate git2;
 extern crate pulldown_cmark;
 extern crate walkdir;
 
-mod markdown;
-mod template;
-
-use dm::ast::{Ident, InputType, ProcReturnType};
-use dm::objtree::ObjectTree;
-use foldhash::HashSet;
-use maud::{Markup, PreEscaped};
-use pulldown_cmark::{BrokenLink, CowStr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 
+use clap::Parser;
+use dm::ast::{AbsolutePath, Ident, InputType, ProcReturnType};
 use dm::docs::*;
+use dm::objtree::ObjectTree;
+use foldhash::HashSet;
+use maud::{Markup, PreEscaped};
+use pulldown_cmark::{BrokenLink, CowStr};
+
+mod markdown;
+mod template;
 
 use markdown::DocBlock;
 
 #[rustfmt::skip]
 const BUILD_INFO: &str = concat!(
-    "dmdoc ", env!("CARGO_PKG_VERSION"), "  Copyright (C) 2017-2025  Tad Hardesty\n",
+    env!("CARGO_PKG_VERSION"), "  Copyright (C) 2017-2025  Tad Hardesty\n",
     include_str!(concat!(env!("OUT_DIR"), "/build-info.txt")), "\n",
     "This program comes with ABSOLUTELY NO WARRANTY. This is free software,\n",
     "and you are welcome to redistribute it under the conditions of the GNU\n",
@@ -34,63 +36,63 @@ const BUILD_INFO: &str = concat!(
 
 const DM_REFERENCE_BASE: &str = "https://www.byond.com/docs/ref/#";
 
-// ----------------------------------------------------------------------------
-// Driver
-
-fn main() {
-    if let Err(e) = main2() {
-        eprintln!("{e}");
-        std::process::exit(1);
-    }
+fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    run(&DmDocCli::parse())
 }
 
-fn main2() -> Result<(), Box<dyn std::error::Error>> {
-    // command-line args
-    let mut environment = None;
-    let mut output_path = "dmdoc".to_owned();
-    let mut index_path = None;
-    let mut dry_run = false;
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-    let mut args = std::env::args();
-    let _ = args.next(); // skip executable name
-    while let Some(arg) = args.next() {
-        if arg == "-V" || arg == "--version" {
-            println!("{BUILD_INFO}");
-            return Ok(());
-        } else if arg == "-e" {
-            environment = Some(args.next().expect("must specify a value for -e"));
-        } else if arg == "--output" {
-            output_path = args.next().expect("must specify a value for --output");
-        } else if arg == "--index" {
-            index_path = Some(args.next().expect("must specify a value for --index"));
-        } else if arg == "--dry-run" {
-            dry_run = true;
-        } else {
-            return Err(format!("unknown argument: {arg}").into());
-        }
-    }
+// ----------------------------------------------------------------------------
+// CLI driver
 
-    let output_path: &Path = output_path.as_ref();
+#[derive(clap::Parser, Debug)]
+#[command(
+    name="dmdoc",
+    version=env!("CARGO_PKG_VERSION"),
+    long_version=concat!(
+        env!("CARGO_PKG_VERSION"), "  Copyright (C) 2017-2026  Tad Hardesty", "\n",
+        "This program comes with ABSOLUTELY NO WARRANTY. This is free software,
+and you are welcome to redistribute it under the conditions of the GNU
+General Public License version 3.", "\n",
+        "\n",
+        include_str!(concat!(env!("OUT_DIR"), "/build-info.txt")),
+    ),
+)]
+pub struct DmDocCli {
+    /// The environment to load, usually a `.dme` file.
+    ///
+    /// May also point to a `SpacemanDMM.toml` or to a directory containing
+    /// a `.dme` file or a `SpacemanDMM.toml`.
+    #[arg(short = 'e', long = "env", default_value = ".")]
+    environment: PathBuf,
 
-    // parse environment
-    let environment = match environment {
-        Some(e) => e.into(),
-        None => match dm::detect_environment_default()? {
-            Some(env) => env,
-            None => {
-                return Err("Unable to find a .dme file in this directory".into());
-            },
-        },
-    };
-    println!("parsing {}", environment.display());
+    /// The HTML output directory.
+    #[arg(short = 'o', long = "output", default_value = "dmdoc")]
+    output: PathBuf,
 
+    /// A `.md` or `.txt` file to use as the contents of the home page.
+    #[arg(long = "index")]
+    index: Option<PathBuf>,
+
+    /// Only report documentation statistics, without outputting HTML.
+    #[arg(long = "dry-run")]
+    dry_run: bool,
+}
+
+fn run(cli: &DmDocCli) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let output_path: &Path = cli.output.as_ref();
+
+    // configure
     let mut context = dm::Context::default();
     context.set_print_severity(Some(dm::Severity::Error));
-    context.autodetect_config(&environment);
-    let mut pp = dm::preprocessor::Preprocessor::new(&context, environment.clone())?;
+    let environment = context.configure_cli(&cli.environment);
+
+    // parse environment
+    println!("parsing {}", environment.display());
+    let mut pp = context.unwrap(dm::Preprocessor::new(&context, environment.clone()));
     let (objtree, module_docs) = {
-        let indents = dm::indents::IndentProcessor::new(&context, &mut pp);
-        let mut parser = dm::parser::Parser::new(&context, indents);
+        let mut parser = dm::Parser::new(&context, &mut pp);
         parser.enable_procs(); // for `set SpacemanDMM_return_type`
         parser.parse_with_module_docs()
     };
@@ -98,8 +100,11 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("collating documented types");
 
-    if index_path.is_none() {
-        index_path.clone_from(&context.config().dmdoc.index_file);
+    let mut index = cli.index.as_deref();
+    if index.is_none()
+        && let Some(configured_index) = &context.config().dmdoc.index_file
+    {
+        index = Some(Path::new(configured_index));
     }
 
     let mut code_directories: HashSet<std::ffi::OsString>;
@@ -108,7 +113,7 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
         // importantly "code", but also "_maps", "interface", and any downstream
         // modular folders) will be searched for `.md` files to include in the docs.
         code_directories = Default::default();
-        context.file_list().for_each(|path| {
+        context.files().for_each(|path| {
             if let Some(std::path::Component::Normal(first)) = path.components().next() {
                 code_directories.insert(first.to_owned());
             }
@@ -179,7 +184,7 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
     let mut macro_to_module_map = BTreeMap::new();
     for (range, (name, define)) in define_history.iter() {
         macro_exists.insert(name.as_str());
-        if !define.docs().is_empty() {
+        if !define.docs.is_empty() {
             let mod_path = module_path(&context.file_path(range.start.file));
             modules_which_exist.insert(mod_path.clone());
             macro_to_module_map.insert(name.as_str(), mod_path);
@@ -193,28 +198,8 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
 
     // if macros have docs, that counts as a module too
     for (range, (name, define)) in define_history.iter() {
-        let (docs, has_params, params, is_variadic);
-        match define {
-            dm::preprocessor::Define::Constant { docs: dc, .. } => {
-                docs = dc;
-                has_params = false;
-                params = &[][..];
-                is_variadic = false;
-            },
-            dm::preprocessor::Define::Function {
-                docs: dc,
-                params: macro_params,
-                variadic,
-                ..
-            } => {
-                docs = dc;
-                has_params = true;
-                params = macro_params;
-                is_variadic = *variadic;
-            },
-        }
         macros_all += 1;
-        if docs.is_empty() {
+        if define.docs.is_empty() {
             continue;
         }
         error_entity_put(format!("#define {name}"));
@@ -230,7 +215,7 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
                 &types_with_docs,
             )
         };
-        let docs = DocBlock::parse(&docs.text(), Some(broken_link_callback));
+        let docs = DocBlock::parse(&define.docs.text(), Some(broken_link_callback));
         let module = module_entry(&mut modules1, &context.file_path(range.start.file));
         module.items_wip.push((
             range.start.line,
@@ -243,9 +228,9 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
             name,
             Define {
                 docs,
-                has_params,
-                params,
-                is_variadic,
+                has_params: !define.params.is_empty(),
+                params: &define.params[..],
+                is_variadic: define.variadic,
                 line: range.start.line,
             },
         );
@@ -254,35 +239,36 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
 
     // search the code tree for Markdown files
     for modules_path in code_directories {
-        for entry in walkdir::WalkDir::new(modules_path)
+        let parent = environment.parent().unwrap();
+        for entry in walkdir::WalkDir::new(parent.join(modules_path))
             .into_iter()
             .filter_entry(is_visible)
         {
             let entry = entry?;
             let path = entry.path();
+            let path2 = path.strip_prefix(parent).unwrap_or(path);
 
-            if let Some(buf) = read_as_markdown(path)? {
-                if Some(path) != index_path.as_ref().map(Path::new) {
-                    let module = module_entry(&mut modules1, path);
-                    module.items_wip.push((
-                        0,
-                        ModuleItem::DocComment(DocComment {
-                            kind: CommentKind::Block,
-                            target: DocTarget::EnclosingItem,
-                            text: buf,
-                        }),
-                    ));
-                }
+            if let Some(buf) = read_as_markdown(path)?
+                && Some(path2) != index
+            {
+                let module = module_entry(&mut modules1, path2);
+                module.items_wip.push((
+                    0,
+                    ModuleItem::DocComment(DocComment {
+                        kind: CommentKind::Block,
+                        target: DocTarget::EnclosingItem,
+                        text: buf.into(),
+                    }),
+                ));
             }
         }
     }
 
     // Incorporate the index file if requested.
     let mut index_docs = None;
-    if let Some(index_path) = index_path {
-        let buf =
-            read_as_markdown(index_path.as_ref())?.expect("file for --index must be .md or .txt");
-        error_entity_put(index_path);
+    if let Some(index_path) = index {
+        let buf = read_as_markdown(index_path)?.expect("file for --index must be .md or .txt");
+        error_entity_put(index_path.display().to_string());
         let broken_link_callback = &mut |link: BrokenLink| -> Option<(CowStr, CowStr)> {
             broken_link_fixer(
                 link,
@@ -347,10 +333,10 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let parent_type = ty.parent_type();
-        if parent_type != ty.parent_path() {
-            if let Some(parent) = parent_type {
-                parsed_type.parent_type = Some(&parent.get().path);
-            }
+        if parent_type != ty.parent_path()
+            && let Some(parent) = parent_type
+        {
+            parsed_type.parent_type = Some(&parent.get().path);
         }
 
         for (name, var) in ty.get().vars.iter() {
@@ -359,11 +345,11 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
                 let mut parent = None;
                 let mut next = ty.parent_type_without_root();
                 while let Some(current) = next {
-                    if let Some(entry) = current.vars.get(name) {
-                        if !entry.value.docs.is_empty() {
-                            parent = Some(current.path[1..].to_owned());
-                            break;
-                        }
+                    if let Some(entry) = current.vars.get(name)
+                        && !entry.value.docs.is_empty()
+                    {
+                        parent = Some(current.path[1..].to_owned());
+                        break;
                     }
                     next = current.parent_type_without_root();
                 }
@@ -397,15 +383,18 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 // `type` is pulled from the parent if necessary
-                let type_ = ty.get_var_declaration(name).map(|decl| VarType {
-                    is_static: decl.var_type.flags.is_static(),
-                    is_const: decl.var_type.flags.is_const(),
-                    is_tmp: decl.var_type.flags.is_tmp(),
-                    is_final: decl.var_type.flags.is_final(),
-                    //is_private: decl.var_type.flags.is_private(),
-                    //is_protected: decl.var_type.flags.is_protected(),
-                    path: &decl.var_type.type_path,
-                    input_type: decl.var_type.input_type,
+                let type_ = ty.get_var_declaration(name).map(|decl| {
+                    let decl = decl.get();
+                    VarType {
+                        is_static: decl.var_type.flags.is_static(),
+                        is_const: decl.var_type.flags.is_const(),
+                        is_tmp: decl.var_type.flags.is_tmp(),
+                        is_final: decl.var_type.flags.is_final(),
+                        //is_private: decl.var_type.flags.is_private(),
+                        //is_protected: decl.var_type.flags.is_protected(),
+                        path: decl.var_type.type_path.as_slice(),
+                        input_type: decl.var_type.input_type,
+                    }
                 });
                 parsed_type.vars.insert(
                     name,
@@ -432,11 +421,11 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
                 let mut parent = None;
                 let mut next = ty.parent_type_without_root();
                 while let Some(current) = next {
-                    if let Some(entry) = current.procs.get(name) {
-                        if !entry.main_value().docs.is_empty() {
-                            parent = Some(current.path[1..].to_owned());
-                            break;
-                        }
+                    if let Some(entry) = current.procs.get(name)
+                        && !entry.main_value().docs.is_empty()
+                    {
+                        parent = Some(current.path[1..].to_owned());
+                        break;
                     }
                     next = current.parent_type_without_root();
                 }
@@ -493,8 +482,8 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
                             .iter()
                             .map(|p| Param {
                                 name: p.name.clone(),
-                                type_path: format_type_path(&p.var_type.type_path),
-                                input_type: p.input_type,
+                                type_path: p.var_type.type_path.to_string(),
+                                input_type: p.var_type.input_type,
                             })
                             .collect(),
                         decl: match proc.declaration {
@@ -659,51 +648,10 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
     {
         // Ensure the diagnostic count is not increased after this point.
         let exit_code = diagnostic_count.into_inner();
-        if dry_run {
-            std::process::exit(exit_code);
+        if cli.dry_run {
+            return Ok(ExitCode::from(u8::try_from(exit_code).unwrap_or(u8::MAX)));
         }
     }
-
-    /*
-    // load tera templates
-    println!("loading templates");
-    let mut tera = template::builtin()?;
-
-    // register tera extensions
-    let linkify_typenames = all_type_names.clone();
-    tera.register_filter("linkify_type", move |value: &Value, _: &HashMap<String, Value>| {
-        match *value {
-            tera::Value::String(ref s) => Ok(linkify_type(&linkify_typenames, s.split('/').skip_while(|b| b.is_empty())).into()),
-            tera::Value::Array(ref a) => Ok(linkify_type(&linkify_typenames, a.iter().filter_map(|v| v.as_str())).into()),
-            _ => Err("linkify_type() input must be string".into()),
-        }
-    });
-    tera.register_filter("length", |value: &Value, _: &HashMap<String, Value>| {
-        match *value {
-            tera::Value::String(ref s) => Ok(s.len().into()),
-            tera::Value::Array(ref a) => Ok(a.len().into()),
-            tera::Value::Object(ref o) => Ok(o.len().into()),
-            _ => Ok(0.into()),
-        }
-    });
-    tera.register_filter("substring", |value: &Value, opts: &HashMap<String, Value>| {
-        match *value {
-            tera::Value::String(ref s) => {
-                let start = opts.get("start").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let mut end = opts
-                    .get("end")
-                    .and_then(|v| v.as_u64())
-                    .map(|s| s as usize)
-                    .unwrap_or(s.len());
-                if end > s.len() {
-                    end = s.len();
-                }
-                Ok(s[start..end].into())
-            }
-            _ => Err("substring() input must be string".into()),
-        }
-    });
-    */
 
     // render
     println!("saving static resources");
@@ -785,7 +733,7 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
 
-    for (_path, details) in modules.iter() {
+    for details in modules.values() {
         let fname = format!("{}.html", details.htmlname);
 
         let mut base = String::new();
@@ -832,10 +780,10 @@ fn main2() -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
-fn find_return_type(code: &dm::ast::Block) -> Option<Vec<Ident>> {
+fn find_return_type(code: &dm::ast::Block) -> Option<AbsolutePath> {
     for stmt in code.iter() {
         if let dm::ast::Statement::Setting {
             name,
@@ -843,11 +791,10 @@ fn find_return_type(code: &dm::ast::Block) -> Option<Vec<Ident>> {
             value,
         } = &stmt.elem
         {
-            if name.as_str() == "SpacemanDMM_return_type" {
-                if let Some(dm::ast::Term::Prefab(fab)) = value.as_term() {
-                    let bits: Vec<_> = fab.path.iter().map(|segment| segment.ident.to_owned()).collect();
-                    return Some(bits);
-                }
+            if name.as_str() == "SpacemanDMM_return_type"
+                && let Some(dm::ast::Term::Prefab(fab)) = value.as_term()
+            {
+                return Some(fab.path.iter().map(|(_, name)| name.to_owned()).collect());
             }
         } else {
             break;
@@ -978,30 +925,30 @@ fn broken_link_fixer<'str>(
         // for example if it's overridden in the DM code but not re-documented.
         if let Some(ty) = objtree.find(ty_path) {
             if let Some(var_name) = var_name {
-                if let Some(var) = ty.get_value(var_name) {
-                    if var.location.is_builtins() {
-                        external_url = Some(match var.docs.builtin_docs {
-                            BuiltinDocs::None => {
-                                format!("{}{}/var/{}", DM_REFERENCE_BASE, ty.path, var_name)
-                            },
-                            BuiltinDocs::ReferenceHash(hash) => {
-                                format!("{DM_REFERENCE_BASE}{hash}")
-                            },
-                        })
-                    }
+                if let Some(var) = ty.get_value(var_name)
+                    && var.location.is_builtins()
+                {
+                    external_url = Some(match var.docs.builtin_docs {
+                        BuiltinDocs::None => {
+                            format!("{}{}/var/{}", DM_REFERENCE_BASE, ty.path, var_name)
+                        },
+                        BuiltinDocs::ReferenceHash(hash) => {
+                            format!("{DM_REFERENCE_BASE}{hash}")
+                        },
+                    })
                 }
             } else if let Some(proc_name) = proc_name {
-                if let Some(proc) = ty.get_proc(proc_name) {
-                    if proc.location.is_builtins() {
-                        external_url = Some(match proc.docs.builtin_docs {
-                            BuiltinDocs::None => {
-                                format!("{}{}/proc/{}", DM_REFERENCE_BASE, ty.path, proc_name)
-                            },
-                            BuiltinDocs::ReferenceHash(hash) => {
-                                format!("{DM_REFERENCE_BASE}{hash}")
-                            },
-                        })
-                    }
+                if let Some(proc) = ty.get_proc(proc_name)
+                    && proc.location.is_builtins()
+                {
+                    external_url = Some(match proc.docs.builtin_docs {
+                        BuiltinDocs::None => {
+                            format!("{}{}/proc/{}", DM_REFERENCE_BASE, ty.path, proc_name)
+                        },
+                        BuiltinDocs::ReferenceHash(hash) => {
+                            format!("{DM_REFERENCE_BASE}{hash}")
+                        },
+                    })
                 }
             } else if ty.location.is_builtins() {
                 external_url = Some(match ty.docs.builtin_docs {
@@ -1130,14 +1077,6 @@ fn is_visible(entry: &walkdir::DirEntry) -> bool {
         .unwrap_or(true)
 }
 
-fn format_type_path(vec: &[Ident]) -> String {
-    if vec.is_empty() {
-        String::new()
-    } else {
-        format!("/{}", vec.join("/"))
-    }
-}
-
 fn linkify_type<'a, I: Iterator<Item = &'a str>>(
     all_type_names: &BTreeSet<String>,
     iter: I,
@@ -1203,7 +1142,7 @@ fn git_info(git: &mut Git) -> Result<(), git2::Error> {
     }
 
     // check that the current revision is an ancestor of its remote
-    let branch = repo.find_branch(req!(head.shorthand()), git2::BranchType::Local)?;
+    let branch = repo.find_branch(head.shorthand()?, git2::BranchType::Local)?;
     if let Ok(Some(name)) = branch.name() {
         name.clone_into(&mut git.branch);
     }
@@ -1223,7 +1162,7 @@ fn git_info(git: &mut Git) -> Result<(), git2::Error> {
     }
 
     let remote = repo.find_remote(remote_name)?;
-    let mut url = req!(remote.url());
+    let mut url = remote.url()?;
     if url.ends_with('/') {
         url = &url[..url.len() - 1];
     }
@@ -1313,10 +1252,7 @@ where
             // determine common position
             while i < stack.len() {
                 {
-                    let bit = match bits.peek() {
-                        Some(bit) => bit,
-                        None => break,
-                    };
+                    let Some(bit) = bits.peek() else { break };
                     if stack[i].full_name != &each.full_name[..len + bit.len()] {
                         break;
                     }
@@ -1504,7 +1440,7 @@ struct Proc {
 struct Param {
     name: Ident,
     type_path: String,
-    input_type: Option<InputType>,
+    input_type: InputType,
 }
 
 /// Module struct exposed to templates.

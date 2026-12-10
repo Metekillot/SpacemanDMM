@@ -3,13 +3,10 @@
 extern crate dreammaker as dm;
 
 fn main() {
-    let context = dm::Context::default();
-    let env = dm::detect_environment_default()
-        .expect("error detecting .dme")
-        .expect("no .dme found");
-    let pp = dm::preprocessor::Preprocessor::new(&context, env).expect("i/o error opening .dme");
-    let indents = dm::indents::IndentProcessor::new(&context, pp);
-    let mut parser = dm::parser::Parser::new(&context, indents);
+    let mut context = dm::Context::default();
+    let env = context.configure_cli(".");
+    let pp = context.unwrap(dm::Preprocessor::new(&context, env));
+    let mut parser = dm::Parser::new(&context, pp);
     parser.enable_procs();
     let ot = parser.parse_object_tree();
 

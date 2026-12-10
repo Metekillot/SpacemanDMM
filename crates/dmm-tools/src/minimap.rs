@@ -27,6 +27,7 @@ pub struct Context<'a> {
     pub render_passes: &'a [Box<dyn RenderPass>],
     pub errors: &'a RwLock<HashSet<String>>,
     pub bump: &'a bumpalo::Bump,
+    pub print_errors: bool,
 }
 
 // This should eventually be faliable and not just shrug it's shoulders at errors and log them.
@@ -52,7 +53,13 @@ pub fn generate(ctx: Context, icon_cache: &IconCache) -> Result<Image, ()> {
     for (key, prefabs) in map.dictionary.iter() {
         atoms.insert(
             key,
-            get_atom_list(objtree, prefabs, render_passes, ctx.errors),
+            get_atom_list(
+                objtree,
+                prefabs,
+                render_passes,
+                ctx.errors,
+                ctx.print_errors,
+            ),
         );
     }
 
@@ -84,7 +91,9 @@ pub fn generate(ctx: Context, icon_cache: &IconCache) -> Result<Image, ()> {
                     pass.adjust_sprite(atom, &mut sprite, objtree, bump);
                 }
                 if sprite.icon.is_empty() {
-                    println!("no icon: {}", atom.type_.path);
+                    if ctx.print_errors {
+                        eprintln!("no icon: {}", atom.type_.path);
+                    }
                     continue;
                 }
                 let atom = Atom { sprite, ..*atom };
@@ -152,9 +161,8 @@ pub fn generate(ctx: Context, icon_cache: &IconCache) -> Result<Image, ()> {
     // Composite the sorted sprites onto the output image.
     let mut map_image = Image::new_rgba(len_x as u32 * TILE_SIZE, len_y as u32 * TILE_SIZE);
     for ((x, y), sprite) in sprites {
-        let icon_file = match icon_cache.retrieve_shared(sprite.icon.as_ref()) {
-            Some(icon_file) => icon_file,
-            None => continue,
+        let Some(icon_file) = icon_cache.retrieve_shared(sprite.icon.as_ref()) else {
+            continue;
         };
 
         if let Some(rect) = icon_file.rect_of(&sprite.icon_state.into(), sprite.dir) {
@@ -174,7 +182,9 @@ pub fn generate(ctx: Context, icon_cache: &IconCache) -> Result<Image, ()> {
                 sprite.icon, sprite.icon_state
             );
             if !ctx.errors.read().unwrap().contains(&key) {
-                eprintln!("{key}");
+                if ctx.print_errors {
+                    eprintln!("{key}");
+                }
                 ctx.errors.write().unwrap().insert(key);
             }
         }
@@ -215,6 +225,7 @@ fn get_atom_list<'a>(
     prefabs: &'a [Prefab],
     render_passes: &[Box<dyn RenderPass>],
     errors: &RwLock<HashSet<String>>,
+    print_errors: bool,
 ) -> Vec<Atom<'a>> {
     let mut result = Vec::new();
 
@@ -226,16 +237,15 @@ fn get_atom_list<'a>(
         }
 
         // look up the type
-        let atom = match Atom::from_prefab(objtree, fab) {
-            Some(x) => x,
-            None => {
-                let key = format!("bad path: {}", fab.path);
-                if !errors.read().unwrap().contains(&key) {
-                    println!("{key}");
-                    errors.write().unwrap().insert(key);
+        let Some(atom) = Atom::from_prefab(objtree, fab) else {
+            let key = format!("bad path: {}", fab.path);
+            if !errors.read().unwrap().contains(&key) {
+                if print_errors {
+                    eprintln!("{key}");
                 }
-                continue;
-            },
+                errors.write().unwrap().insert(key);
+            }
+            continue;
         };
 
         for pass in render_passes {
@@ -353,10 +363,10 @@ impl<'a> GetVar<'a> for Atom<'a> {
     }
 
     fn get_var_inner(&self, key: &str, objtree: &'a ObjectTree) -> Option<&'a Constant> {
-        if let Some(prefab) = self.prefab {
-            if let Some(v) = prefab.get(key) {
-                return Some(v);
-            }
+        if let Some(prefab) = self.prefab
+            && let Some(v) = prefab.get(key)
+        {
+            return Some(v);
         }
         let mut current = Some(self.type_);
         while let Some(t) = current.take() {

@@ -1,23 +1,26 @@
 //! DreamChecker, a robust static analysis and typechecking engine for
 //! DreamMaker.
+#![forbid(unsafe_code)]
 #![allow(dead_code, unused_variables)]
 
 extern crate dreammaker as dm;
-use dm::ast::*;
+
+use std::collections::{BTreeMap, VecDeque};
+
+use bitflags::bitflags;
 use dm::constants::{ConstFn, Constant};
 use dm::objtree::{ObjectTree, ProcRef, TypeRef};
 use dm::{Context, DMError, Location, Severity};
-
+use dm::{ast::*, ident};
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
-use std::collections::{BTreeMap, VecDeque};
 
-mod type_expr;
-use type_expr::TypeExpr;
 mod switch_rand_range;
-use switch_rand_range::check_switch_rand_range;
-
 #[doc(hidden)] // Intended for the tests only.
 pub mod test_helpers;
+mod type_expr;
+
+use switch_rand_range::check_switch_rand_range;
+use type_expr::TypeExpr;
 
 // ----------------------------------------------------------------------------
 // Helper structures
@@ -164,6 +167,7 @@ impl<'o> AssumptionSet<'o> {
                 ConstFn::Generator => {
                     AssumptionSet::from_valid_instance(objtree.expect("/generator"))
                 },
+                ConstFn::Vector => AssumptionSet::from_valid_instance(objtree.expect("/vector")),
                 ConstFn::Filter => AssumptionSet::default(),
                 ConstFn::File => AssumptionSet::default(),
             },
@@ -214,6 +218,8 @@ pub struct Analysis<'o> {
     value: Option<Constant>,
     fix_hint: Option<(Location, String)>,
     is_impure: Option<bool>,
+    /// Whether this expression is the current proc's `src` object.
+    receiver_is_self: bool,
 }
 
 impl<'o> Analysis<'o> {
@@ -224,6 +230,7 @@ impl<'o> Analysis<'o> {
             value: None,
             fix_hint: None,
             is_impure: None,
+            receiver_is_self: false,
         }
     }
 
@@ -234,6 +241,7 @@ impl<'o> Analysis<'o> {
             value: Some(Constant::Null(None)),
             fix_hint: None,
             is_impure: None,
+            receiver_is_self: false,
         }
     }
 
@@ -258,14 +266,22 @@ impl<'o> Analysis<'o> {
             value: Some(value),
             fix_hint: None,
             is_impure: None,
+            receiver_is_self: false,
         }
     }
 
     fn with_fix_hint<S: Into<String>>(mut self, location: Location, desc: S) -> Self {
-        if location != Location::default() {
+        if location != Location::UNKNOWN {
             self.fix_hint = Some((location, desc.into()));
         }
         self
+    }
+
+    fn just_fix_hint(&self) -> Analysis<'o> {
+        Analysis {
+            fix_hint: self.fix_hint.clone(),
+            ..Analysis::empty()
+        }
     }
 }
 
@@ -275,11 +291,11 @@ trait WithFixHint {
 
 impl WithFixHint for DMError {
     fn with_fix_hint(mut self, analysis: &Analysis) -> Self {
-        if let Some((loc, desc)) = analysis.fix_hint.clone() {
-            if !loc.is_builtins() {
-                // Don't try to tell people to edit the builtins.
-                self.add_note(loc, desc);
-            }
+        if let Some((loc, desc)) = analysis.fix_hint.clone()
+            && !loc.is_builtins()
+        {
+            // Don't try to tell people to edit the builtins.
+            self.add_note(loc, desc);
         }
         self
     }
@@ -306,6 +322,7 @@ impl<'o> From<AssumptionSet<'o>> for Analysis<'o> {
             value: None,
             fix_hint: None,
             is_impure: None,
+            receiver_is_self: false,
         }
     }
 }
@@ -324,6 +341,7 @@ impl<'o> From<StaticType<'o>> for Analysis<'o> {
             fix_hint: None,
             value: None,
             is_impure: None,
+            receiver_is_self: false,
         }
     }
 }
@@ -404,7 +422,6 @@ struct CalledAt {
     others: u32,
 }
 
-#[derive(Default)]
 struct KwargInfo {
     location: Location,
     // kwarg name -> location that the proc is called with that arg
@@ -463,7 +480,7 @@ impl<'o> ProcDirective<'o> {
                 ),
             )
             .with_errortype("disabled_directive")
-            .set_severity(Severity::Warning));
+            .with_severity(Severity::Warning));
         }
         if let Some((_, originallocation)) = self.directive.get(&proc) {
             return Err(error(
@@ -472,7 +489,7 @@ impl<'o> ProcDirective<'o> {
             )
             .with_note(*originallocation, "first definition here")
             .with_errortype("sets_directive_twice")
-            .set_severity(Severity::Warning));
+            .with_severity(Severity::Warning));
         }
         self.directive.insert(proc, (enable, location));
         Ok(())
@@ -496,12 +513,11 @@ impl<'o> ProcDirective<'o> {
     }
 
     fn try_copy_from_parent(&mut self, proc: ProcRef<'o>) {
-        if !self.directive.contains_key(&proc) {
-            if let Some(parent) = proc.parent_proc() {
-                if let Some((_, true, location)) = self.get_self_or_parent(parent) {
-                    let _ = self.insert(proc, true, location);
-                }
-            }
+        if !self.directive.contains_key(&proc)
+            && let Some(parent) = proc.parent_proc()
+            && let Some((_, true, location)) = self.get_self_or_parent(parent)
+        {
+            let _ = self.insert(proc, true, location);
         }
     }
 }
@@ -512,10 +528,10 @@ pub fn directive_value_to_truthy(expr: &Expression, location: Location) -> Resul
     match expr.as_term() {
         Some(Term::Int(0)) => Ok(false),
         Some(Term::Int(1)) => Ok(true),
-        Some(Term::Ident(i)) if i == "FALSE" => Ok(false),
-        Some(Term::Ident(i)) if i == "TRUE" => Ok(true),
+        Some(Term::Ident(i)) if *i == ident!("FALSE") => Ok(false),
+        Some(Term::Ident(i)) if *i == ident!("TRUE") => Ok(true),
         _ => Err(error(location, format!("invalid value for set {expr:?}"))
-            .set_severity(Severity::Warning)),
+            .with_severity(Severity::Warning)),
     }
 }
 
@@ -593,6 +609,43 @@ impl<'o> ViolatingOverrides<'o> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SleepAnalysisVersion {
+    CallTree,
+    DynamicDispatch,
+    ReceiverProvenance,
+}
+
+impl From<u8> for SleepAnalysisVersion {
+    fn from(version: u8) -> Self {
+        match version {
+            1 => Self::CallTree,
+            2 => Self::DynamicDispatch,
+            3.. => Self::ReceiverProvenance,
+            _ => Self::DynamicDispatch,
+        }
+    }
+}
+
+impl SleepAnalysisVersion {
+    fn tracks_receiver_provenance(self) -> bool {
+        matches!(self, Self::ReceiverProvenance)
+    }
+}
+
+/// An edge in the call tree: proc called, call site, whether it's a new context
+/// (`spawn`), the receiver type, whether the call is exact (never dispatches to
+/// an override), and whether it runs on the caller's own object (self-calls,
+/// `..()`, `.()`) so the receiver is inherited rather than taken from `src`.
+struct CallEdge<'o> {
+    proc: ProcRef<'o>,
+    location: Location,
+    new_context: bool,
+    src: TypeRef<'o>,
+    is_exact: bool,
+    inherit_receiver: bool,
+}
+
 /// A deeper analysis of an ObjectTree
 pub struct AnalyzeObjectTree<'o> {
     context: &'o Context,
@@ -600,6 +653,7 @@ pub struct AnalyzeObjectTree<'o> {
 
     return_type: HashMap<ProcRef<'o>, TypeExpr<'o>>,
     must_call_parent: ProcDirective<'o>,
+    must_not_call_parent: ProcDirective<'o>,
     must_not_override: ProcDirective<'o>,
     private: ProcDirective<'o>,
     protected: ProcDirective<'o>,
@@ -610,7 +664,7 @@ pub struct AnalyzeObjectTree<'o> {
     // Debug(ProcRef) -> KwargInfo
     used_kwargs: BTreeMap<String, KwargInfo>,
 
-    call_tree: HashMap<ProcRef<'o>, Vec<(ProcRef<'o>, Location, bool)>>,
+    call_tree: HashMap<ProcRef<'o>, Vec<CallEdge<'o>>>,
 
     sleeping_procs: ViolatingProcs<'o>,
     impure_procs: ViolatingProcs<'o>,
@@ -619,8 +673,9 @@ pub struct AnalyzeObjectTree<'o> {
 
     sleeping_overrides: ViolatingOverrides<'o>,
     impure_overrides: ViolatingOverrides<'o>,
-}
 
+    sleep_analysis_version: SleepAnalysisVersion,
+}
 impl<'o> AnalyzeObjectTree<'o> {
     pub fn new(context: &'o Context, objtree: &'o ObjectTree) -> Self {
         let mut return_type = HashMap::default();
@@ -635,6 +690,12 @@ impl<'o> AnalyzeObjectTree<'o> {
             return_type,
             must_call_parent: ProcDirective::new(
                 "SpacemanDMM_should_call_parent",
+                true,
+                false,
+                false,
+            ),
+            must_not_call_parent: ProcDirective::new(
+                "SpacemanDMM_should_not_call_parent",
                 true,
                 false,
                 false,
@@ -663,6 +724,7 @@ impl<'o> AnalyzeObjectTree<'o> {
             waitfor_procs: Default::default(),
             sleeping_overrides: Default::default(),
             impure_overrides: Default::default(),
+            sleep_analysis_version: context.config().dreamchecker.sleep_analysis_version.into(),
         }
     }
 
@@ -685,6 +747,7 @@ impl<'o> AnalyzeObjectTree<'o> {
         let procdirective = match directive {
             "SpacemanDMM_should_not_override" => &mut self.must_not_override,
             "SpacemanDMM_should_call_parent" => &mut self.must_call_parent,
+            "SpacemanDMM_should_not_call_parent" => &mut self.must_not_call_parent,
             "SpacemanDMM_private_proc" => &mut self.private,
             "SpacemanDMM_protected_proc" => &mut self.protected,
             "SpacemanDMM_should_not_sleep" => &mut self.must_not_sleep,
@@ -694,24 +757,23 @@ impl<'o> AnalyzeObjectTree<'o> {
             other => {
                 error(location, format!("unknown linter setting {directive:?}"))
                     .with_errortype("unknown_linter_setting")
-                    .set_severity(Severity::Warning)
+                    .with_severity(Severity::Warning)
                     .register(self.context);
                 return;
             },
         };
 
-        if procdirective.set_at_definition {
-            if let Some(procdef) = &mut proc.get_declaration() {
-                if procdef.location != proc.get().location {
-                    error(
-                        location,
-                        format!("Can't define procs {directive} outside their initial definition"),
-                    )
-                    .set_severity(Severity::Warning)
-                    .register(self.context);
-                    return;
-                }
-            }
+        if procdirective.set_at_definition
+            && let Some(procdef) = &mut proc.get_declaration()
+            && procdef.location != proc.get().location
+        {
+            error(
+                location,
+                format!("Can't define procs {directive} outside their initial definition"),
+            )
+            .with_severity(Severity::Warning)
+            .register(self.context);
+            return;
         }
 
         match directive_value_to_truthy(expr, location) {
@@ -726,44 +788,50 @@ impl<'o> AnalyzeObjectTree<'o> {
         }
     }
 
-    pub fn check_proc_call_tree(&mut self) {
+    fn check_proc_call_tree_v1(&mut self) {
         for (procref, &(_, location)) in self.must_not_sleep.directive.iter() {
             if let Some(sleepvec) = self.sleeping_procs.get_violators(*procref) {
-                error(procref.get().location, format!("{procref} sets SpacemanDMM_should_not_sleep but calls blocking built-in(s)"))
-                    .with_note(location, "SpacemanDMM_should_not_sleep set here")
-                    .with_errortype("must_not_sleep")
-                    .with_blocking_builtins(sleepvec)
-                    .register(self.context)
+                error(
+                    procref.get().location,
+                    format!(
+                        "{procref} sets SpacemanDMM_should_not_sleep but calls blocking built-in(s)"
+                    ),
+                )
+                .with_note(location, "SpacemanDMM_should_not_sleep set here")
+                .with_errortype("must_not_sleep")
+                .with_blocking_builtins(sleepvec)
+                .register(self.context);
             }
+
             let mut visited = HashSet::<ProcRef<'o>>::new();
             let mut to_visit = VecDeque::<(ProcRef<'o>, CallStack, bool)>::new();
             if let Some(procscalled) = self.call_tree.get(procref) {
-                for (proccalled, location, new_context) in procscalled {
+                for each in procscalled {
                     let mut callstack = CallStack::default();
-                    callstack.add_step(*proccalled, *location, *new_context);
-                    to_visit.push_back((*proccalled, callstack, *new_context));
+                    callstack.add_step(each.proc, each.location, each.new_context);
+                    to_visit.push_back((each.proc, callstack, each.new_context));
                 }
             }
             while let Some((nextproc, callstack, new_context)) = to_visit.pop_front() {
                 if !visited.insert(nextproc) {
                     continue;
                 }
-                if self.waitfor_procs.contains(&nextproc) {
-                    continue;
-                }
-                if self.sleep_exempt.get(nextproc).is_some() {
-                    continue;
-                }
-                if new_context {
+                if self.waitfor_procs.contains(&nextproc)
+                    || self.sleep_exempt.get(nextproc).is_some()
+                    || new_context
+                {
                     continue;
                 }
                 if let Some(sleepvec) = self.sleeping_procs.get_violators(nextproc) {
-                    error(procref.get().location, format!("{procref} sets SpacemanDMM_should_not_sleep but calls blocking proc {nextproc}"))
-                        .with_note(location, "SpacemanDMM_should_not_sleep set here")
-                        .with_errortype("must_not_sleep")
-                        .with_callstack(&callstack)
-                        .with_blocking_builtins(sleepvec)
-                        .register(self.context)
+                    error(
+                        procref.get().location,
+                        format!("{procref} sets SpacemanDMM_should_not_sleep but calls blocking proc {nextproc}"),
+                    )
+                    .with_note(location, "SpacemanDMM_should_not_sleep set here")
+                    .with_errortype("must_not_sleep")
+                    .with_callstack(&callstack)
+                    .with_blocking_builtins(sleepvec)
+                    .register(self.context);
                 } else if let Some(overridesleep) =
                     self.sleeping_overrides.get_override_violators(nextproc)
                 {
@@ -773,25 +841,213 @@ impl<'o> AnalyzeObjectTree<'o> {
                         {
                             continue;
                         }
-                        error(procref.get().location, format!("{procref} calls {nextproc} which has override child proc that sleeps {child_violator}"))
-                            .with_note(location, "SpacemanDMM_should_not_sleep set here")
-                            .with_errortype("must_not_sleep")
-                            .with_callstack(&callstack)
-                            .with_blocking_builtins(self.sleeping_procs.get_violators(*child_violator).unwrap())
-                            .register(self.context)
+                        error(
+                            procref.get().location,
+                            format!("{procref} calls {nextproc} which has override child proc that sleeps {child_violator}"),
+                        )
+                        .with_note(location, "SpacemanDMM_should_not_sleep set here")
+                        .with_errortype("must_not_sleep")
+                        .with_callstack(&callstack)
+                        .with_blocking_builtins(
+                            self.sleeping_procs.get_violators(*child_violator).unwrap(),
+                        )
+                        .register(self.context);
                     }
                 }
                 if let Some(calledvec) = self.call_tree.get(&nextproc) {
-                    for (proccalled, location, new_context) in calledvec.iter() {
+                    for each in calledvec {
                         let mut newstack = callstack.clone();
-                        newstack.add_step(*proccalled, *location, *new_context);
-                        to_visit.push_back((*proccalled, newstack, *new_context));
+                        newstack.add_step(each.proc, each.location, each.new_context);
+                        to_visit.push_back((each.proc, newstack, each.new_context));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn check_proc_call_tree(&mut self) {
+        match self.sleep_analysis_version {
+            SleepAnalysisVersion::CallTree => self.check_proc_call_tree_v1(),
+            SleepAnalysisVersion::DynamicDispatch | SleepAnalysisVersion::ReceiverProvenance => {
+                self.check_proc_call_tree_v2_v3(
+                    self.sleep_analysis_version.tracks_receiver_provenance(),
+                )
+            },
+        }
+    }
+
+    fn check_proc_call_tree_v2_v3(&mut self, receiver_provenance: bool) {
+        // prepare for the worst case, avoiding the reallocations _is_ faster and less memory expensive
+        let total_procs = self
+            .objtree
+            .iter_types()
+            .flat_map(|type_ref: TypeRef| type_ref.iter_self_procs())
+            .count();
+        let mut visited = HashSet::<ProcRef<'o>>::with_capacity(total_procs);
+        let mut to_visit = VecDeque::<(
+            ProcRef<'o>,
+            CallStack,
+            bool,
+            ProcRef<'o>,
+            TypeRef<'o>,
+            bool,
+            bool,
+        )>::new();
+        let mut must_not_sleep: Vec<_> = self.must_not_sleep.directive.iter().collect();
+        must_not_sleep.sort_by_key(|(procref, _)| procref.get().location);
+        for (procref, &(_, location)) in must_not_sleep {
+            if !visited.insert(*procref) {
+                continue;
+            }
+
+            if let Some(sleepvec) = self.sleeping_procs.get_violators(*procref) {
+                error(
+                    procref.get().location,
+                    format!(
+                        "{procref} sets SpacemanDMM_should_not_sleep but calls blocking built-in(s)"
+                    ),
+                )
+                .with_note(location, "SpacemanDMM_should_not_sleep set here")
+                .with_errortype("must_not_sleep")
+                .with_blocking_builtins(sleepvec)
+                .register(self.context)
+            }
+
+            let procref_type = procref.ty();
+            if let Some(calledvec) = self.call_tree.get(procref) {
+                for each in calledvec.iter() {
+                    let mut newstack = CallStack::default();
+                    newstack.add_step(each.proc, each.location, each.new_context);
+                    let receiver = if each.inherit_receiver {
+                        procref_type
+                    } else {
+                        each.src
+                    };
+                    to_visit.push_back((
+                        each.proc,
+                        newstack,
+                        each.new_context,
+                        each.proc,
+                        receiver,
+                        each.is_exact,
+                        !receiver_provenance || each.inherit_receiver,
+                    ));
+                }
+            }
+
+            let procref_type_index = procref_type.index();
+            while let Some((
+                nextproc,
+                callstack,
+                new_context,
+                parent_proc,
+                receiver,
+                is_exact,
+                receiver_is_stable,
+            )) = to_visit.pop_front()
+            {
+                if new_context {
+                    continue;
+                }
+                if !visited.insert(nextproc) {
+                    continue;
+                }
+                if self.waitfor_procs.contains(&nextproc) {
+                    continue;
+                }
+                if self.sleep_exempt.get(nextproc).is_some() {
+                    continue;
+                }
+                // Skip A->B->C chains when a B->C chain would be detected.
+                if self.must_not_sleep.directive.contains_key(&nextproc) {
+                    continue;
+                }
+
+                if let Some(sleepvec) = self.sleeping_procs.get_violators(nextproc) {
+                    let parent_proc_type_index = parent_proc.ty().index();
+                    let next_proc_type_index = nextproc.ty().index();
+
+                    let proc_is_on_same_type_as_setting =
+                        next_proc_type_index == procref_type_index;
+                    let proc_is_override = next_proc_type_index != parent_proc_type_index;
+
+                    let desc = if proc_is_on_same_type_as_setting && proc_is_override {
+                        format!(
+                            "{procref} sets SpacemanDMM_should_not_sleep but has override child proc that sleeps {nextproc}"
+                        )
+                    } else if proc_is_override {
+                        format!(
+                            "{procref} calls {parent_proc} which has override child proc that sleeps {nextproc}"
+                        )
+                    } else {
+                        format!(
+                            "{procref} sets SpacemanDMM_should_not_sleep but calls blocking proc {nextproc}"
+                        )
+                    };
+
+                    error(procref.get().location, desc)
+                        .with_note(location, "SpacemanDMM_should_not_sleep set here")
+                        .with_errortype("must_not_sleep")
+                        .with_callstack(&callstack)
+                        .with_blocking_builtins(sleepvec)
+                        .register(self.context);
+
+                    // Abort now, we don't want to go unnecessarily deep
+                    continue;
+                }
+
+                // Only overrides at or below the receiver type can be dispatched
+                // to; once dispatched, the candidate's own type is a tighter
+                // bound on the runtime object than the original receiver.
+                if (!receiver_provenance || receiver_is_stable)
+                    && !is_exact
+                    && nextproc.ty().index() != self.objtree.root().index()
+                {
+                    nextproc.recurse_children_within(receiver, &mut |child_proc| {
+                        to_visit.push_back((
+                            child_proc,
+                            callstack.clone(),
+                            false,
+                            nextproc,
+                            child_proc.ty(),
+                            true,
+                            true,
+                        ));
+                    });
+                }
+
+                if let Some(calledvec) = self.call_tree.get(&nextproc) {
+                    for each in calledvec.iter() {
+                        let mut newstack = callstack.clone();
+                        newstack.add_step(each.proc, each.location, each.new_context);
+                        // Self-calls inherit this receiver; explicit calls use their own.
+                        let call_receiver = if each.inherit_receiver {
+                            receiver
+                        } else {
+                            each.src
+                        };
+                        let call_receiver_stable =
+                            !receiver_provenance || (each.inherit_receiver && receiver_is_stable);
+                        to_visit.push_back((
+                            each.proc,
+                            newstack,
+                            each.new_context,
+                            each.proc,
+                            call_receiver,
+                            each.is_exact,
+                            call_receiver_stable,
+                        ));
                     }
                 }
             }
         }
 
-        for (procref, (_, location)) in self.must_be_pure.directive.iter() {
+        drop(visited);
+        drop(to_visit);
+
+        let mut must_be_pure: Vec<_> = self.must_be_pure.directive.iter().collect();
+        must_be_pure.sort_by_key(|(procref, _)| procref.get().location);
+        for (procref, (_, location)) in must_be_pure {
             if let Some(impurevec) = self.impure_procs.get_violators(*procref) {
                 error(
                     procref.get().location,
@@ -805,10 +1061,10 @@ impl<'o> AnalyzeObjectTree<'o> {
             let mut visited = HashSet::<ProcRef<'o>>::new();
             let mut to_visit = VecDeque::<(ProcRef<'o>, CallStack)>::new();
             if let Some(procscalled) = self.call_tree.get(procref) {
-                for (proccalled, location, new_context) in procscalled {
+                for each in procscalled {
                     let mut callstack = CallStack::default();
-                    callstack.add_step(*proccalled, *location, *new_context);
-                    to_visit.push_back((*proccalled, callstack));
+                    callstack.add_step(each.proc, each.location, each.new_context);
+                    to_visit.push_back((each.proc, callstack));
                 }
             }
             while let Some((nextproc, callstack)) = to_visit.pop_front() {
@@ -840,10 +1096,10 @@ impl<'o> AnalyzeObjectTree<'o> {
                     }
                 }
                 if let Some(calledvec) = self.call_tree.get(&nextproc) {
-                    for (proccalled, location, new_context) in calledvec.iter() {
+                    for each in calledvec.iter() {
                         let mut newstack = callstack.clone();
-                        newstack.add_step(*proccalled, *location, *new_context);
-                        to_visit.push_back((*proccalled, newstack));
+                        newstack.add_step(each.proc, *location, each.new_context);
+                        to_visit.push_back((each.proc, newstack));
                     }
                 }
             }
@@ -855,14 +1111,14 @@ impl<'o> AnalyzeObjectTree<'o> {
         let proc_location = proc.get().location;
 
         // Need to extract OUR declaration, and not our parent's. so we do the stupid
-        if let Some(proc_type) = proc.ty().get().procs.get(proc.name()) {
-            if let Some(declaration) = &proc_type.declaration {
-                let proc_flags = declaration.flags;
-                if proc_flags.is_final() {
-                    // lemon todo: this should run, but it doesn't appear to trigger an error like I'd want. needs looking into imo
-                    if let Err(error) = self.must_not_override.insert(proc, true, proc_location) {
-                        self.context.register_error(error);
-                    }
+        if let Some(proc_type) = proc.ty().get().procs.get(proc.name())
+            && let Some(declaration) = &proc_type.declaration
+        {
+            let proc_flags = declaration.flags;
+            if proc_flags.is_final() {
+                // lemon todo: this should run, but it doesn't appear to trigger an error like I'd want. needs looking into imo
+                if let Err(error) = self.must_not_override.insert(proc, true, proc_location) {
+                    self.context.register_error(error);
                 }
             }
         }
@@ -870,15 +1126,16 @@ impl<'o> AnalyzeObjectTree<'o> {
         if let Some(decl) = proc.get_declaration() {
             match &decl.return_type {
                 ProcReturnType::InputType(input_type) => {
-                    if let Some(path) = input_type.to_typepath() {
-                        if let Some(ty) = self.objtree.find(path) {
-                            self.return_type
-                                .insert(proc, TypeExpr::from(StaticType::Type(ty)));
-                        }
+                    if let Some(path) = input_type.to_typepath()
+                        && let Some(ty) = self.objtree.find(path)
+                    {
+                        self.return_type
+                            .insert(proc, TypeExpr::from(StaticType::Type(ty)));
                     }
                 },
                 ProcReturnType::TypePath(bits) => {
-                    if let Ok(ty) = crate::static_type(self.objtree, proc_location, bits) {
+                    if let Ok(ty) = crate::static_type(self.objtree, proc_location, bits.as_slice())
+                    {
                         self.return_type.insert(proc, TypeExpr::from(ty));
                     }
                 },
@@ -892,10 +1149,10 @@ impl<'o> AnalyzeObjectTree<'o> {
                 ..
             } = statement.elem
             {
-                if name == "SpacemanDMM_return_type" {
+                if *name == ident!("SpacemanDMM_return_type") {
                     if let Some(Term::Prefab(fab)) = value.as_term() {
                         let bits: Vec<_> =
-                            fab.path.iter().map(|segment| segment.ident.to_owned()).collect();
+                            fab.path.iter().map(|(_, name)| name.to_owned()).collect();
                         let ty = self.static_type(statement.location, &bits);
                         self.return_type.insert(proc, TypeExpr::from(ty));
                     } else {
@@ -912,7 +1169,7 @@ impl<'o> AnalyzeObjectTree<'o> {
                     self.add_directive_or_error(proc, name.as_str(), value, statement.location);
                 } else if !KNOWN_SETTING_NAMES.contains(&name.as_str()) {
                     error(statement.location, format!("unknown setting {name:?}"))
-                        .set_severity(Severity::Warning)
+                        .with_severity(Severity::Warning)
                         .register(self.context);
                 } else {
                     match name.as_str() {
@@ -922,7 +1179,7 @@ impl<'o> AnalyzeObjectTree<'o> {
                                     statement.location,
                                     format!("set {} must be 0/1/TRUE/FALSE", name.as_str()),
                                 )
-                                .set_severity(Severity::Warning)
+                                .with_severity(Severity::Warning)
                                 .with_errortype("invalid_set_value")
                                 .register(self.context);
                             }
@@ -942,7 +1199,7 @@ impl<'o> AnalyzeObjectTree<'o> {
                                                 name.as_str()
                                             ),
                                         )
-                                        .set_severity(Severity::Warning)
+                                        .with_severity(Severity::Warning)
                                         .with_errortype("invalid_set_value")
                                         .register(self.context);
                                     },
@@ -950,13 +1207,14 @@ impl<'o> AnalyzeObjectTree<'o> {
                             }
                         },
                         "invisibility" => {
-                            if let Some(Term::Int(i)) = value.as_term() {
-                                if *i >= 0 && *i <= 100 {
-                                    continue;
-                                }
+                            if let Some(Term::Int(i)) = value.as_term()
+                                && *i >= 0
+                                && *i <= 100
+                            {
+                                continue;
                             }
                             error(statement.location, "set invisibility must be 0-100")
-                                .set_severity(Severity::Warning)
+                                .with_severity(Severity::Warning)
                                 .with_errortype("invalid_set_value")
                                 .register(self.context);
                         },
@@ -975,7 +1233,9 @@ impl<'o> AnalyzeObjectTree<'o> {
             // New() propogates via ..() and causes weirdness
             return;
         }
-        if self.sleeping_procs.get_violators(proc).is_some() {
+        if self.sleep_analysis_version == SleepAnalysisVersion::CallTree
+            && self.sleeping_procs.get_violators(proc).is_some()
+        {
             let mut next = proc.parent_proc();
             while let Some(current) = next {
                 self.sleeping_overrides.insert_override(current, proc);
@@ -1089,7 +1349,7 @@ fn static_type<'o>(
     location: Location,
     mut of: &[Ident],
 ) -> Result<StaticType<'o>, DMError> {
-    while !of.is_empty()
+    while let Some((first, rest)) = of.split_first()
         && [
             "static",
             "global",
@@ -1100,14 +1360,14 @@ fn static_type<'o>(
             "SpacemanDMM_private",
             "SpacemanDMM_protected",
         ]
-        .contains(&&*of[0])
+        .contains(&first.as_str())
     {
-        of = &of[1..];
+        of = rest;
     }
 
     if of.is_empty() {
         Ok(StaticType::None)
-    } else if of[0] == "list" {
+    } else if of[0] == ident!("list") {
         let keys = static_type(objtree, location, &of[1..])?;
         Ok(StaticType::List {
             list: objtree.expect("/list"),
@@ -1118,7 +1378,7 @@ fn static_type<'o>(
     } else {
         Err(error(
             location,
-            format!("undefined type: {}", FormatTreePath(of)),
+            format!("undefined type: {}", AbsolutePath::display(of)),
         ))
     }
 }
@@ -1145,10 +1405,10 @@ pub fn check_var_defs(objtree: &ObjectTree, context: &Context) {
             }
 
             for (varname, typevar) in typeref.vars.iter() {
-                if varname == "vars" {
+                if *varname == ident!("vars") {
                     continue;
                 }
-                if path == "/client" && varname == "parent_type" {
+                if path == "/client" && *varname == ident!("parent_type") {
                     continue;
                 }
 
@@ -1204,91 +1464,118 @@ pub fn check_var_defs(objtree: &ObjectTree, context: &Context) {
 
 // ----------------------------------------------------------------------------
 // Procedure analyzer
+
+bitflags! {
+    #[derive(Clone, Copy, Debug)]
+    pub struct ControlFlags: u32 {
+        const RETURN = 1 << 0;
+        const CONTINUE = 1 << 1;
+        const BREAK = 1 << 2;
+    }
+}
+
 #[derive(Debug)]
 pub struct ControlFlow {
-    pub returns: bool,
-    pub continues: bool,
-    pub breaks: bool,
-    pub fuzzy: bool,
+    // Control operations that might or might not happen, depending on how things like for loops or if blocks run
+    // We shunt stuff from will_flags here once we become unsure on if it'll happen or not
+    pub might_flags: ControlFlags,
+    // Control operations that will happen, at least at this point in processing
+    pub will_flags: ControlFlags,
 }
 
 impl ControlFlow {
     pub fn alltrue() -> ControlFlow {
         ControlFlow {
-            returns: true,
-            continues: true,
-            breaks: true,
-            fuzzy: false,
+            might_flags: ControlFlags::empty(),
+            will_flags: ControlFlags::all(),
         }
     }
 
     pub fn allfalse() -> ControlFlow {
         ControlFlow {
-            returns: false,
-            continues: false,
-            breaks: false,
-            fuzzy: false,
+            might_flags: ControlFlags::empty(),
+            will_flags: ControlFlags::empty(),
+        }
+    }
+
+    pub fn returns() -> ControlFlow {
+        ControlFlow {
+            might_flags: ControlFlags::empty(),
+            will_flags: ControlFlags::RETURN,
+        }
+    }
+
+    pub fn continues() -> ControlFlow {
+        ControlFlow {
+            might_flags: ControlFlags::empty(),
+            will_flags: ControlFlags::CONTINUE,
+        }
+    }
+
+    pub fn breaks() -> ControlFlow {
+        ControlFlow {
+            might_flags: ControlFlags::empty(),
+            will_flags: ControlFlags::BREAK,
         }
     }
 
     pub fn terminates(&self) -> bool {
-        !self.fuzzy && (self.returns || self.continues || self.breaks)
+        self.will_flags
+            .intersects(ControlFlags::RETURN | ControlFlags::CONTINUE | ControlFlags::BREAK)
     }
 
     pub fn terminates_loop(&self) -> bool {
-        !self.fuzzy && (self.returns || self.breaks)
+        self.will_flags
+            .intersects(ControlFlags::RETURN | ControlFlags::BREAK)
+            && !self.might_flags.intersects(ControlFlags::CONTINUE)
     }
 
     pub fn no_else(&mut self) {
-        self.returns = false;
-        self.continues = false;
-        self.breaks = false;
+        self.might_flags |= self.will_flags;
+        self.will_flags = ControlFlags::empty();
     }
 
     pub fn merge(&mut self, other: ControlFlow) {
-        if !self.fuzzy && other.returns {
-            self.returns = true;
-        }
-        if other.fuzzy {
-            self.returns = false;
-        }
-        if other.continues {
-            self.continues = true;
-        }
-        if other.breaks {
-            self.breaks = true;
-        }
-        if other.fuzzy {
-            self.fuzzy = true;
-        }
+        self.might_flags |= other.might_flags;
+        self.will_flags |= other.will_flags;
     }
 
-    pub fn merge_false(&mut self, other: ControlFlow) {
-        if !other.returns {
-            self.returns = false;
-        }
-        if !other.continues {
-            self.continues = false;
-        }
-        if !other.breaks {
-            self.breaks = false;
-        }
-        if other.fuzzy {
-            self.fuzzy = true;
-        }
-    }
-
-    pub fn finalize(&mut self) {
-        if self.returns || self.breaks || self.continues {
-            self.fuzzy = false;
-        }
+    pub fn falsify_with(&mut self, other: ControlFlow) {
+        // Falsify anything the other guy cannot do
+        self.will_flags &= other.will_flags;
+        // Infect ourselves with what might happen
+        self.might_flags |= other.will_flags | other.might_flags;
     }
 
     pub fn end_loop(&mut self) {
-        self.returns = false;
-        self.continues = false;
-        self.breaks = false;
-        self.fuzzy = false;
+        // Kill all the control flow stuff that is confined to our loop
+        // We can't be sure that our loop will ever run, so we clear out EVERYTHING
+        self.might_flags |= self.will_flags;
+        self.will_flags = ControlFlags::empty();
+        // Might flags exsits so we can tell what might happen TO THE CURRENT SCOPE WE ARE IN
+        // So it's not helpful to hold onto stuff that isn't return
+        self.might_flags
+            .remove(ControlFlags::CONTINUE | ControlFlags::BREAK);
+    }
+
+    // For capping a loop we are sure will run
+    pub fn end_guaranteed_loop(&mut self) {
+        // This one's more complicated, if we will NEVER continue or break then we're allowed to pass returns up the chain as guaranteed.
+        // If we could ever, then we're not
+        if self
+            .might_flags
+            .intersects(ControlFlags::CONTINUE | ControlFlags::BREAK)
+        {
+            // Return might happen, but it is not guarenteed due to the other control flow
+            self.might_flags |= self.will_flags & ControlFlags::RETURN;
+            self.will_flags = ControlFlags::empty();
+        } else {
+            self.will_flags
+                .remove(ControlFlags::CONTINUE | ControlFlags::BREAK);
+        }
+        // Clear out the stuff we don't need anymore
+        self.might_flags
+            .remove(ControlFlags::CONTINUE | ControlFlags::BREAK);
     }
 }
 
@@ -1301,7 +1588,7 @@ struct LocalVar<'o> {
 impl<'o> From<Analysis<'o>> for LocalVar<'o> {
     fn from(analysis: Analysis<'o>) -> Self {
         LocalVar {
-            location: Location::default(),
+            location: Location::UNKNOWN,
             analysis,
         }
     }
@@ -1357,7 +1644,14 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
             Analysis::from_static_type(self.objtree.expect("/callee")).into(),
         );
         if !self.ty.is_root() {
-            local_vars.insert("src".into(), Analysis::from_static_type(self.ty).into());
+            local_vars.insert(
+                "src".into(),
+                Analysis {
+                    receiver_is_self: true,
+                    ..Analysis::from_static_type(self.ty)
+                }
+                .into(),
+            );
         }
         local_vars.insert(
             "global".into(),
@@ -1367,12 +1661,14 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 value: None,
                 fix_hint: None,
                 is_impure: Some(true),
+                receiver_is_self: false,
             }
             .into(),
         );
 
         for param in self.proc_ref.get().parameters.iter() {
-            let mut analysis = self.static_type(param.location, &param.var_type.type_path);
+            let mut analysis =
+                self.static_type(param.location, param.var_type.type_path.as_slice());
             analysis.is_impure = Some(true); // all params are impure
             local_vars.insert(
                 param.name.clone(),
@@ -1390,31 +1686,46 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
 
         if let Some(parent) = self.proc_ref.parent_proc() {
             if let Some((proc, true, location)) = self.env.private.get_self_or_parent(self.proc_ref)
+                && proc != self.proc_ref
             {
-                if proc != self.proc_ref {
-                    error(
-                        self.proc_ref.location,
-                        format!("proc overrides private parent, prohibited by {proc}"),
-                    )
-                    .with_note(location, "prohibited by this private_proc annotation")
-                    .with_errortype("private_proc")
-                    .register(self.context);
-                }
+                error(
+                    self.proc_ref.location,
+                    format!("proc overrides private parent, prohibited by {proc}"),
+                )
+                .with_note(location, "prohibited by this private_proc annotation")
+                .with_errortype("private_proc")
+                .register(self.context);
             }
             if let Some((proc, true, location)) =
                 self.env.must_not_override.get_self_or_parent(self.proc_ref)
+                && proc != self.proc_ref
             {
-                if proc != self.proc_ref {
+                error(
+                    self.proc_ref.location,
+                    format!("proc overrides parent, prohibited by {proc}"),
+                )
+                .with_note(location, "prohibited by this must_not_override annotation")
+                .with_errortype("must_not_override")
+                .register(self.context);
+            }
+            if self.calls_parent {
+                if !matches!(
+                    self.env.must_not_call_parent.get(self.proc_ref),
+                    Some((false, _))
+                ) && let Some((true, location)) = self.env.must_not_call_parent.get(parent)
+                {
                     error(
                         self.proc_ref.location,
-                        format!("proc overrides parent, prohibited by {proc}"),
+                        format!("proc calls parent, prohibited by {parent}"),
                     )
-                    .with_note(location, "prohibited by this must_not_override annotation")
-                    .with_errortype("must_not_override")
+                    .with_note(
+                        *location,
+                        "required by this must_not_call_parent annotation",
+                    )
+                    .with_errortype("must_not_call_parent")
                     .register(self.context);
                 }
-            }
-            if !self.calls_parent {
+            } else {
                 if let Some((proc, true, location)) =
                     self.env.must_call_parent.get_self_or_parent(self.proc_ref)
                 {
@@ -1441,7 +1752,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 )
                 .with_errortype("redefined_proc")
                 .with_note(parent.location, "previous definition is here")
-                .set_severity(Severity::Hint)
+                .with_severity(Severity::Hint)
                 .register(self.context);
             }
         }
@@ -1502,12 +1813,12 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
             error(location, "control flow condition is a constant evalutation")
                 .with_errortype("control_condition_static")
                 .register(self.context);
-        } else if let Some(term) = expression.as_term() {
-            if term.is_static() {
-                error(location, "control flow condition is a static term")
-                    .with_errortype("control_condition_static")
-                    .register(self.context);
-            }
+        } else if let Some(term) = expression.as_term()
+            && term.is_static()
+        {
+            error(location, "control flow condition is a static term")
+                .with_errortype("control_condition_static")
+                .register(self.context);
         }
     }
 
@@ -1521,26 +1832,18 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
             Statement::Expr(expr) => {
                 match expr {
                     Expression::Base { term, follow } => {
-                        if let Term::Call(call, vec) = &term.elem {
-                            if !follow.iter().any(|f| matches!(f.elem, Follow::Call(..))) {
-                                if let Some(proc) = self.ty.get_proc(call) {
-                                    if let Some((_, _, loc)) =
-                                        self.env.must_be_pure.get_self_or_parent(proc)
-                                    {
-                                        error(
-                                            location,
-                                            format!(
-                                                "call to pure proc {call} discards return value"
-                                            ),
-                                        )
-                                        .with_note(
-                                            loc,
-                                            "prohibited by this must_be_pure annotation",
-                                        )
-                                        .register(self.context);
-                                    }
-                                }
-                            }
+                        if let Term::Call(call, vec) = &term.elem
+                            && !follow.iter().any(|f| matches!(f.elem, Follow::Call(..)))
+                            && let Some(proc) = self.ty.get_proc(call)
+                            && let Some((_, _, loc)) =
+                                self.env.must_be_pure.get_self_or_parent(proc)
+                        {
+                            error(
+                                location,
+                                format!("call to pure proc {call} discards return value"),
+                            )
+                            .with_note(loc, "prohibited by this must_be_pure annotation")
+                            .register(self.context);
                         }
                     },
                     Expression::BinaryOp {
@@ -1549,14 +1852,14 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                         rhs,
                     } => {
                         let lhsanalysis = self.visit_expression(location, lhs, None, local_vars);
-                        if let Some(impurity) = lhsanalysis.is_impure {
-                            if impurity {
-                                self.env.impure_procs.insert_violator(
-                                    self.proc_ref,
-                                    "purity breaking << on expression",
-                                    location,
-                                );
-                            }
+                        if let Some(impurity) = lhsanalysis.is_impure
+                            && impurity
+                        {
+                            self.env.impure_procs.insert_violator(
+                                self.proc_ref,
+                                "purity breaking << on expression",
+                                location,
+                            );
                         }
                     },
                     _ => {},
@@ -1567,36 +1870,21 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 // TODO: factor in the previous return type if there was one
                 if self.inside_newcontext > 0 {
                     error(location, "returning a value in a spawn has no effect")
-                        .set_severity(Severity::Warning)
+                        .with_severity(Severity::Warning)
                         .register(self.context);
                 }
                 let return_type = self.visit_expression(location, expr, None, local_vars);
                 local_vars.get_mut(".").unwrap().analysis = return_type;
-                return ControlFlow {
-                    returns: true,
-                    continues: false,
-                    breaks: false,
-                    fuzzy: false,
-                };
+                return ControlFlow::returns();
             },
             Statement::Return(None) => {
-                return ControlFlow {
-                    returns: true,
-                    continues: false,
-                    breaks: false,
-                    fuzzy: false,
-                }
+                return ControlFlow::returns();
             },
             Statement::Crash(expr) => {
                 if let Some(expr) = expr {
                     self.visit_expression(location, expr, None, local_vars);
                 }
-                return ControlFlow {
-                    returns: true,
-                    continues: false,
-                    breaks: false,
-                    fuzzy: false,
-                };
+                return ControlFlow::returns();
             },
             Statement::Throw(expr) => {
                 self.visit_expression(location, expr, None, local_vars);
@@ -1604,7 +1892,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
             Statement::While { condition, block } => {
                 let mut scoped_locals = local_vars.clone();
                 // We don't check for static/determine conditions because while(TRUE) is so common.
-                self.visit_expression(location, condition, None, &mut scoped_locals);
+                self.visit_expression(location, &condition.elem, None, &mut scoped_locals);
                 let mut state = self.visit_block(block, &mut scoped_locals, false);
                 state.end_loop();
                 return state;
@@ -1615,9 +1903,10 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 if state.terminates_loop() {
                     error(
                         location,
-                        "do while terminates without ever reaching condition",
+                        "do-while terminates without ever reaching condition",
                     )
                     .register(self.context);
+                    state.end_guaranteed_loop();
                     return state;
                 }
                 self.visit_expression(
@@ -1627,7 +1916,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                     &mut scoped_locals,
                 );
 
-                state.end_loop();
+                state.end_guaranteed_loop();
                 return state;
             },
             Statement::If { arms, else_arm } => {
@@ -1653,7 +1942,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                             error(condition.location, "if condition is always true")
                                 .with_errortype("if_condition_determinate")
                                 .register(self.context);
-                            allterm.merge_false(state);
+                            allterm.falsify_with(state);
                             alwaystrue = true;
                         },
                         Some(false) => {
@@ -1661,24 +1950,21 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                                 .with_errortype("if_condition_determinate")
                                 .register(self.context);
                         },
-                        None => allterm.merge_false(state),
+                        None => allterm.falsify_with(state),
                     };
                 }
                 if let Some(else_arm) = else_arm {
-                    if alwaystrue {
-                        if let Some(else_expr) = else_arm.first() {
-                            error(else_expr.location ,"unreachable else block, preceeding if/elseif condition(s) are always true")
-                                .with_errortype("unreachable_code")
-                                .register(self.context);
-                        }
+                    if alwaystrue && let Some(else_expr) = else_arm.first() {
+                        error(else_expr.location, "unreachable else block, preceeding if/elseif condition(s) are always true")
+                            .with_errortype("unreachable_code")
+                            .register(self.context);
                     }
                     let state = self.visit_block(else_arm, &mut local_vars.clone(), false);
-                    allterm.merge_false(state);
+                    allterm.falsify_with(state);
                 } else {
                     allterm.no_else();
                     return allterm;
                 }
-                allterm.finalize();
                 return allterm;
             },
             Statement::ForInfinite { block } => {
@@ -1737,12 +2023,12 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                                 } else if atom.is_subtype_of(&ty) {
                                     // Iffy conceptually, but the only detections on /tg/ are false positives in the
                                     // component system, where we loop over `var/datum/parent` that is known to be an
-                                    // atom in a way that's hard for Dreamchecker to capture.
+                                    // atom in a way that's hard for DreamChecker to capture.
                                     error(
                                         location,
                                         "iterating over a /datum which might not be an /atom",
                                     )
-                                    .set_severity(Severity::Hint)
+                                    .with_severity(Severity::Hint)
                                     .register(self.context);
                                 } else {
                                     // The type is a /datum/foo subtype that definitely can't be looped over.
@@ -1791,19 +2077,20 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                     self.visit_var(location, var_type, name, Some(start), &mut scoped_locals);
                 }
                 let mut state = self.visit_block(block, &mut scoped_locals, false);
-                if let Some(startterm) = start.as_term() {
-                    if let Some(endterm) = end.as_term() {
-                        if let Some(validity) = startterm.valid_for_range(endterm, step.as_ref()) {
-                            if !validity {
-                                error(
-                                    location,
-                                    "for range loop body is never reached due to invalid range",
-                                )
-                                .register(self.context);
-                            } else {
-                                return state;
-                            }
-                        }
+                if let Some(startterm) = start.as_term()
+                    && let Some(endterm) = end.as_term()
+                    && let Some(validity) = startterm.valid_for_range(endterm, step.as_ref())
+                {
+                    if !validity {
+                        error(
+                            location,
+                            "for range loop body is never reached due to invalid range",
+                        )
+                        .register(self.context);
+                    } else {
+                        // the body is ALWAYS executed, so it's safe to pass up some control fields
+                        state.end_guaranteed_loop();
+                        return state;
                     }
                 }
                 state.end_loop();
@@ -1820,12 +2107,12 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 mode: SettingMode::Assign,
                 value,
             } => {
-                if name != "waitfor" {
+                if *name != ident!("waitfor") {
                     return ControlFlow::allfalse();
                 }
                 if match value.as_term() {
                     Some(Term::Int(0)) => true,
-                    Some(Term::Ident(i)) if i == "FALSE" => true,
+                    Some(Term::Ident(i)) if *i == ident!("FALSE") => true,
                     _ => false,
                 } {
                     self.env.waitfor_procs.insert(self.proc_ref);
@@ -1852,12 +2139,14 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 self.visit_expression(location, input, None, local_vars);
                 for (case, block) in cases.iter() {
                     let mut scoped_locals = local_vars.clone();
-                    if let [dm::ast::Case::Exact(Expression::BinaryOp {
-                        op: BinaryOp::Or, ..
-                    })] = case.elem[..]
+                    if let [
+                        dm::ast::Case::Exact(Expression::BinaryOp {
+                            op: BinaryOp::Or, ..
+                        }),
+                    ] = case.elem[..]
                     {
                         error(case.location, "Elements in a switch-case branch separated by ||, this is likely in error and should be replaced by a comma")
-                            .set_severity(Severity::Warning)
+                            .with_severity(Severity::Warning)
                             .register(self.context);
                     }
                     for case_part in case.elem.iter() {
@@ -1882,16 +2171,15 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                         }
                     }
                     let state = self.visit_block(block, &mut scoped_locals, false);
-                    allterm.merge_false(state);
+                    allterm.falsify_with(state);
                 }
                 if let Some(default) = default {
                     let state = self.visit_block(default, &mut local_vars.clone(), false);
-                    allterm.merge_false(state);
+                    allterm.falsify_with(state);
                 } else {
                     allterm.no_else();
                     return allterm;
                 }
-                allterm.finalize();
                 return allterm;
             },
             Statement::TryCatch {
@@ -1908,17 +2196,16 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                             catch_params.len()
                         ),
                     )
-                    .set_severity(Severity::Warning)
+                    .with_severity(Severity::Warning)
                     .register(self.context);
                 }
                 let mut catch_locals = local_vars.clone();
                 for caught in catch_params.iter() {
-                    let (var_name, mut type_path) = match caught.split_last() {
-                        Some(x) => x,
-                        None => continue,
+                    let Some((var_name, mut type_path)) = caught.as_slice().split_last() else {
+                        continue;
                     };
                     match type_path.split_first() {
-                        Some((first, rest)) if first == "var" => type_path = rest,
+                        Some((first, rest)) if *first == ident!("var") => type_path = rest,
                         _ => {},
                     }
                     let var_type: VarType = type_path.iter().map(ToOwned::to_owned).collect();
@@ -1927,20 +2214,10 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 self.visit_block(catch_block, &mut catch_locals, false);
             },
             Statement::Continue(_) => {
-                return ControlFlow {
-                    returns: false,
-                    continues: true,
-                    breaks: false,
-                    fuzzy: true,
-                }
+                return ControlFlow::continues();
             },
             Statement::Break(_) => {
-                return ControlFlow {
-                    returns: false,
-                    continues: false,
-                    breaks: true,
-                    fuzzy: true,
-                }
+                return ControlFlow::breaks();
             },
             Statement::Goto(_) => {},
             Statement::Label { name: _, block } => {
@@ -1978,12 +2255,12 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                                 } else if atom.is_subtype_of(&ty) {
                                     // Iffy conceptually, but the only detections on /tg/ are false positives in the
                                     // component system, where we loop over `var/datum/parent` that is known to be an
-                                    // atom in a way that's hard for Dreamchecker to capture.
+                                    // atom in a way that's hard for DreamChecker to capture.
                                     error(
                                         location,
                                         "iterating over a /datum which might not be an /atom",
                                     )
-                                    .set_severity(Severity::Hint)
+                                    .with_severity(Severity::Hint)
                                     .register(self.context);
                                 } else {
                                     // The type is a /datum/foo subtype that definitely can't be looped over.
@@ -2016,7 +2293,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 // There is currently no way to change that.
                 let var_type_value = VarType {
                     flags: VarTypeFlags::default(),
-                    type_path: Box::new([]),
+                    type_path: AbsolutePath::default(),
                     input_type: InputType::default(),
                 };
                 self.visit_var(location, &var_type_value, value, None, &mut scoped_locals);
@@ -2052,7 +2329,9 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
         local_vars: &mut HashMap<Ident, LocalVar<'o>>,
     ) {
         // Calculate type hint
-        let static_type = self.env.static_type(location, &var_type.type_path);
+        let static_type = self
+            .env
+            .static_type(location, var_type.type_path.as_slice());
         // Visit the expression if it's there
         let mut analysis = match value {
             Some(expr) => {
@@ -2126,7 +2405,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                                     location,
                                     format!("ambiguous `{}` on left side of an `in`", unary.name()),
                                 )
-                                .set_severity(Severity::Warning)
+                                .with_severity(Severity::Warning)
                                 .with_errortype("ambiguous_in_lhs")
                                 .with_note(
                                     location,
@@ -2152,7 +2431,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                             location,
                             format!("ambiguous `{op}` on left side of an `in`"),
                         )
-                        .set_severity(Severity::Warning)
+                        .with_severity(Severity::Warning)
                         .with_errortype("ambiguous_in_lhs")
                         .with_note(
                             location,
@@ -2169,7 +2448,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                             location,
                             format!("ambiguous `{op}` on left side of an `in`"),
                         )
-                        .set_severity(Severity::Warning)
+                        .with_severity(Severity::Warning)
                         .with_errortype("ambiguous_in_lhs")
                         .with_note(
                             location,
@@ -2186,7 +2465,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                             location,
                             "ambiguous ternary on left side of an `in`".to_string(),
                         )
-                        .set_severity(Severity::Warning)
+                        .with_severity(Severity::Warning)
                         .with_errortype("ambiguous_in_lhs")
                         .with_note(location, "add parentheses to fix: `a ? b : (c in d)`")
                         .with_note(
@@ -2243,8 +2522,9 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
             Expression::TernaryOp { cond, if_, else_ } => {
                 // TODO: be sensible
                 self.visit_expression(location, cond, None, local_vars);
-                let ty = self.visit_expression(location, if_, type_hint, local_vars);
-                self.visit_expression(location, else_, type_hint, local_vars);
+                let mut ty = self.visit_expression(location, if_, type_hint, local_vars);
+                let else_ty = self.visit_expression(location, else_, type_hint, local_vars);
+                ty.receiver_is_self &= else_ty.receiver_is_self;
                 ty
             },
         }
@@ -2265,11 +2545,9 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
             Term::Float(number) => {
                 Analysis::from_value(self.objtree, Constant::from(*number), type_hint)
             },
-            Term::String(text) => Analysis::from_value(
-                self.objtree,
-                Constant::String(text.clone().into()),
-                type_hint,
-            ),
+            Term::String(text) => {
+                Analysis::from_value(self.objtree, Constant::String(text.clone()), type_hint)
+            },
             Term::Resource(text) => Analysis::from_value(
                 self.objtree,
                 Constant::Resource(text.clone().into()),
@@ -2282,7 +2560,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                     var.analysis
                         .clone()
                         .with_fix_hint(var.location, "add additional type info here")
-                } else if unscoped_name == "type" {
+                } else if *unscoped_name == ident!("type") {
                     // Strictly speaking "type" might be any subset of our current type, but let's return something useful
                     // so that `nameof(type::foo)` is sensible.
                     let ty = self.ty;
@@ -2293,10 +2571,11 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                         value: Some(Constant::Prefab(Box::new(pop))),
                         fix_hint: None,
                         is_impure: None,
+                        receiver_is_self: false,
                     }
                 } else if let Some(decl) = self.ty.get_var_declaration(unscoped_name) {
                     let mut ana = self
-                        .static_type(location, &decl.var_type.type_path)
+                        .static_type(location, decl.var_type.type_path.as_slice())
                         .with_fix_hint(decl.location, "add additional type info here");
                     ana.is_impure = Some(true);
                     ana
@@ -2309,7 +2588,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
             Term::GlobalIdent(global_name) => {
                 if let Some(decl) = self.objtree.root().get_var_declaration(global_name) {
                     let mut ana = self
-                        .static_type(location, &decl.var_type.type_path)
+                        .static_type(location, decl.var_type.type_path.as_slice())
                         .with_fix_hint(decl.location, "add additional type info here");
                     ana.is_impure = Some(true);
                     ana
@@ -2322,7 +2601,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
 
             Term::Expr(expr) => self.visit_expression(location, expr, type_hint, local_vars),
             Term::Prefab(prefab) => {
-                if let Some(nav) = self.ty.navigate_path(&prefab.path) {
+                if let Some(nav) = self.ty.navigate_path(prefab.path.as_slice()) {
                     let ty = nav.ty(); // TODO: handle proc/verb paths here
                     let pop = dm::constants::Pop::from_path_str(&ty.path);
                     Analysis {
@@ -2331,13 +2610,11 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                         value: Some(Constant::Prefab(Box::new(pop))),
                         fix_hint: None,
                         is_impure: None,
+                        receiver_is_self: false,
                     }
                 } else {
-                    error(
-                        location,
-                        format!("failed to resolve path {}", FormatTypePath(&prefab.path)),
-                    )
-                    .register(self.context);
+                    error(location, format!("failed to resolve path {}", prefab.path))
+                        .register(self.context);
                     Analysis::empty()
                 }
             },
@@ -2364,14 +2641,15 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 self.check_type_sleepers(self.ty, location, unscoped_name);
                 let src = self.ty;
                 if let Some(proc) = self.ty.get_proc(unscoped_name) {
-                    self.visit_call(location, src, proc, args, false, local_vars)
-                } else if unscoped_name == "__PROC__" {
-                    self.visit_call(location, src, self.proc_ref, args, false, local_vars)
-                } else if unscoped_name == "SpacemanDMM_unlint" {
+                    // Unscoped call: runs on the current object, receiver inherited.
+                    self.visit_call(location, src, proc, args, false, true, local_vars)
+                } else if *unscoped_name == ident!("__PROC__") {
+                    self.visit_call(location, src, self.proc_ref, args, false, true, local_vars)
+                } else if *unscoped_name == ident!("SpacemanDMM_unlint") {
                     // Escape hatch for cases like `src` in macros used in
                     // global procs.
                     Analysis::empty()
-                } else if unscoped_name == "SpacemanDMM_debug" {
+                } else if *unscoped_name == ident!("SpacemanDMM_debug") {
                     eprintln!("SpacemanDMM_debug:");
                     for arg in args.iter() {
                         eprintln!(
@@ -2392,16 +2670,14 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
             Term::SelfCall(args) => {
                 let src = self.ty;
                 let proc = self.proc_ref;
-                // Self calls are exact, and won't ever call an override.
-                self.visit_call(location, src, proc, args, true, local_vars)
+                self.visit_call(location, src, proc, args, true, true, local_vars)
             },
             Term::ParentCall(args) => {
                 self.calls_parent = true;
                 if let Some(proc) = self.proc_ref.parent_proc() {
                     // TODO: if args are empty, call w/ same args
                     let src = self.ty;
-                    // Parent calls are exact, and won't ever call an override.
-                    self.visit_call(location, src, proc, args, true, local_vars)
+                    self.visit_call(location, src, proc, args, true, true, local_vars)
                 } else {
                     error(location, format!("proc has no parent: {}", self.proc_ref))
                         .with_errortype("proc_has_no_parent")
@@ -2411,7 +2687,15 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
             },
             Term::GlobalCall(global_name, args) => {
                 if let Some(proc) = self.objtree.root().get_proc(global_name) {
-                    self.visit_call(location, self.objtree.root(), proc, args, true, local_vars)
+                    self.visit_call(
+                        location,
+                        self.objtree.root(),
+                        proc,
+                        args,
+                        true,
+                        false,
+                        local_vars,
+                    )
                 } else {
                     error(location, format!("undefined global proc: {global_name:?}"))
                         .register(self.context);
@@ -2430,15 +2714,12 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 }
             },
             Term::NewPrefab { prefab, args } => {
-                if let Some(nav) = self.ty.navigate_path(&prefab.path) {
+                if let Some(nav) = self.ty.navigate_path(prefab.path.as_slice()) {
                     // TODO: handle proc/verb paths here
                     self.visit_new(location, nav.ty(), args, local_vars)
                 } else {
-                    error(
-                        location,
-                        format!("failed to resolve path {}", FormatTypePath(&prefab.path)),
-                    )
-                    .register(self.context);
+                    error(location, format!("failed to resolve path {}", prefab.path))
+                        .register(self.context);
                     Analysis::empty()
                 }
             },
@@ -2548,6 +2829,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                     value: Some(Constant::Prefab(Box::new(pop))),
                     fix_hint: None,
                     is_impure: None,
+                    receiver_is_self: false,
                 }
             },
             Term::__PROC__ => {
@@ -2565,6 +2847,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                     value: Some(Constant::Prefab(Box::new(pop))),
                     fix_hint: None,
                     is_impure: None,
+                    receiver_is_self: false,
                 }
             },
         }
@@ -2586,6 +2869,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 // New calls are exact: `new /datum()` will always call
                 // `/datum/New()` and never an override.
                 true,
+                false,
                 local_vars,
             );
         } else if typepath.path != "/list"
@@ -2615,14 +2899,14 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                     );
                 }
             },
-            "/world" => {
-                if self.inside_newcontext == 0 && matches!(unscoped_name, "Import" | "Export") {
-                    self.env.sleeping_procs.insert_violator(
-                        self.proc_ref,
-                        format!("world.{unscoped_name}").as_str(),
-                        location,
-                    );
-                }
+            "/world"
+                if self.inside_newcontext == 0 && matches!(unscoped_name, "Import" | "Export") =>
+            {
+                self.env.sleeping_procs.insert_violator(
+                    self.proc_ref,
+                    format!("world.{unscoped_name}").as_str(),
+                    location,
+                );
             },
             _ => {},
         }
@@ -2650,13 +2934,11 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                         lhs,
                         rhs,
                     } = arg
+                        && let Some(term) = lhs.as_term()
+                        && let Some(_name) = term.as_kwarg_key()
                     {
-                        if let Some(term) = lhs.as_term() {
-                            if let Some(_name) = term.as_kwarg_key() {
-                                // Don't visit_expression the kwarg key.
-                                argument_value = rhs;
-                            }
-                        }
+                        // Don't visit_expression the kwarg key.
+                        argument_value = rhs;
                     }
                     self.visit_expression(location, argument_value, None, local_vars);
                 }
@@ -2665,9 +2947,9 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
 
             Follow::Index(_, expr) => {
                 self.visit_expression(location, expr, None, local_vars);
-                // TODO: differentiate between L[1] and L[non_numeric_key]
                 match lhs.static_ty {
                     StaticType::List { keys, .. } => {
+                        // TODO: differentiate between L[1] and L[non_numeric_key]
                         let mut res = Analysis::from(*keys);
                         if let Some((loc, _)) = lhs.fix_hint {
                             res.fix_hint =
@@ -2675,15 +2957,24 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                         }
                         res
                     },
-                    StaticType::Type(typeref) => {
-                        if typeref.get_proc("operator[]").is_none() {
+                    StaticType::Type(typeref) => match typeref.get_proc("operator[]") {
+                        Some(proc) => self.visit_call(
+                            location,
+                            typeref,
+                            proc,
+                            std::slice::from_ref(expr),
+                            false,
+                            false,
+                            local_vars,
+                        ),
+                        None => {
                             error(location, format!("invalid list access on {}", typeref.path))
                                 .with_errortype("improper_index")
                                 .register(self.context);
-                        }
-                        lhs.clone()
+                            lhs.just_fix_hint()
+                        },
                     },
-                    _ => lhs.clone(), // carry through fix_hint
+                    _ => lhs.just_fix_hint(),
                 }
             },
             Follow::Field(kind, name) => {
@@ -2697,18 +2988,22 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                     }
                     Analysis::empty()
                 } else if let Some(ty) = lhs.static_ty.basic_type() {
-                    if ty.path == "/callee" && name == "proc" {
+                    if ty.path == "/callee" && *name == ident!("proc") {
                         // Special cased for now because this might be the only place it appears?
                         // Or maybe we should also handle new procpath() returning a procpath.
                         Analysis::from(StaticType::Proc)
                     } else if let Some(decl) = ty.get_var_declaration(name) {
-                        if ty != self.ty && decl.var_type.flags.is_private() {
+                        if decl.ty().is_root() && !ty.is_root() {
+                            error(location, format!("undefined field: {name:?} on {ty}"))
+                                .with_note(decl.location, format!("there is a global /var/{name}"))
+                                .register(self.context);
+                        } else if ty != self.ty && decl.var_type.flags.is_private() {
                             error(
                                 location,
                                 format!("field {name:?} on {ty} is declared as private"),
                             )
                             .with_errortype("private_var")
-                            .set_severity(Severity::Warning)
+                            .with_severity(Severity::Warning)
                             .with_note(decl.location, "definition is here")
                             .register(self.context);
                         } else if !self.ty.is_subtype_of(ty.get())
@@ -2719,11 +3014,11 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                                 format!("field {name:?} on {ty} is declared as protected"),
                             )
                             .with_errortype("protected_var")
-                            .set_severity(Severity::Warning)
+                            .with_severity(Severity::Warning)
                             .with_note(decl.location, "definition is here")
                             .register(self.context);
                         }
-                        self.static_type(location, &decl.var_type.type_path)
+                        self.static_type(location, decl.var_type.type_path.as_slice())
                             .with_fix_hint(decl.location, "add additional type info here")
                     } else {
                         error(location, format!("undefined field: {name:?} on {ty}"))
@@ -2735,7 +3030,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                         location,
                         format!("field access requires static type: {name:?}"),
                     )
-                    .set_severity(Severity::Warning)
+                    .with_severity(Severity::Warning)
                     .with_errortype("field_access_static_type")
                     .with_fix_hint(&lhs)
                     .register(self.context);
@@ -2761,7 +3056,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                                 .register(self.context);
                             return Analysis::empty();
                         }
-                        let typepath = dm::ast::FormatTreePath(&typepop.path).to_string();
+                        let typepath = typepop.path.to_string();
                         let Some(found_type) = self.objtree.find(typepath.as_str()) else {
                             error(location, format!("static access requires an existing typepath, {typepath} found instead"))
                                 .register(self.context);
@@ -2778,8 +3073,16 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                     .register(self.context);
                     return Analysis::empty();
                 };
+                if decl.ty().is_root() && !real_type.is_root() {
+                    error(
+                        location,
+                        format!("undefined field: {name:?} on {real_type}"),
+                    )
+                    .with_note(decl.location, format!("there is a global /var/{name}"))
+                    .register(self.context);
+                }
 
-                self.static_type(location, &decl.var_type.type_path)
+                self.static_type(location, decl.var_type.type_path.as_slice())
                     .with_fix_hint(decl.location, "add additional type info here")
             },
 
@@ -2787,46 +3090,53 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 if let Some(ty) = lhs.static_ty.basic_type() {
                     self.check_type_sleepers(ty, location, name);
                     if let Some(proc) = ty.get_proc(name) {
-                        if let Some((privateproc, true, decllocation)) =
+                        if proc.ty().is_root() && !ty.is_root() {
+                            error(location, format!("undefined proc: {name:?} on {ty}"))
+                                .with_note(
+                                    proc.location,
+                                    format!("there is a global /proc/{name}()"),
+                                )
+                                .register(self.context);
+                        } else if let Some((privateproc, true, decllocation)) =
                             self.env.private.get_self_or_parent(proc)
+                            && ty != privateproc.ty()
                         {
-                            if ty != privateproc.ty() {
-                                error(
-                                    location,
-                                    format!(
-                                        "{} attempting to call private proc {}, types do not match",
-                                        self.proc_ref, privateproc
-                                    ),
-                                )
-                                .with_errortype("private_proc")
-                                .with_note(
-                                    decllocation,
-                                    "prohibited by this private_proc annotation",
-                                )
-                                .register(self.context);
-                                return Analysis::empty(); // dont double up with visit_call()
-                            }
-                        }
-                        if let Some((protectedproc, true, decllocation)) =
+                            error(
+                                location,
+                                format!(
+                                    "{} attempting to call private proc {}, types do not match",
+                                    self.proc_ref, privateproc
+                                ),
+                            )
+                            .with_errortype("private_proc")
+                            .with_note(decllocation, "prohibited by this private_proc annotation")
+                            .register(self.context);
+                            return Analysis::empty(); // dont double up with visit_call()
+                        } else if let Some((protectedproc, true, decllocation)) =
                             self.env.protected.get_self_or_parent(proc)
+                            && !self.ty.is_subtype_of(protectedproc.ty().get())
                         {
-                            if !self.ty.is_subtype_of(protectedproc.ty().get()) {
-                                error(
-                                    location,
-                                    format!(
-                                        "{} attempting to call protected proc {}",
-                                        self.proc_ref, protectedproc
-                                    ),
-                                )
-                                .with_errortype("protected_proc")
-                                .with_note(
-                                    decllocation,
-                                    "prohibited by this protected_proc annotation",
-                                )
-                                .register(self.context);
-                            }
+                            error(
+                                location,
+                                format!(
+                                    "{} attempting to call protected proc {}",
+                                    self.proc_ref, protectedproc
+                                ),
+                            )
+                            .with_errortype("protected_proc")
+                            .with_note(decllocation, "prohibited by this protected_proc annotation")
+                            .register(self.context);
                         }
-                        self.visit_call(location, ty, proc, arguments, false, local_vars)
+                        self.visit_call(
+                            location,
+                            ty,
+                            proc,
+                            arguments,
+                            false,
+                            lhs.receiver_is_self
+                                && self.env.sleep_analysis_version.tracks_receiver_provenance(),
+                            local_vars,
+                        )
                     } else {
                         error(location, format!("undefined proc: {name:?} on {ty}"))
                             .register(self.context);
@@ -2837,7 +3147,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                         location,
                         format!("proc call requires static type: {name:?}"),
                     )
-                    .set_severity(Severity::Warning)
+                    .with_severity(Severity::Warning)
                     .with_errortype("proc_call_static_type")
                     .with_fix_hint(&lhs)
                     .register(self.context);
@@ -2863,7 +3173,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                                 .register(self.context);
                             return Analysis::empty();
                         }
-                        let typepath = dm::ast::FormatTreePath(&typepop.path).to_string();
+                        let typepath = typepop.path.to_string();
                         let Some(found_type) = self.objtree.find(typepath.as_str()) else {
                             error(location, format!("static proc reference requires an existing typepath, {typepath} found instead"))
                                 .register(self.context);
@@ -2877,6 +3187,11 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                         .register(self.context);
                     return Analysis::empty();
                 };
+                if decl.ty().is_root() && !real_type.is_root() {
+                    error(location, format!("undefined proc: {name:?} on {real_type}"))
+                        .with_note(decl.location, format!("there is a global /proc/{name}()"))
+                        .register(self.context);
+                }
 
                 // Gonna build the proc's path
                 let mut path_elements: Vec<Ident> = real_type
@@ -2891,13 +3206,14 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                     path_elements.push(declaration.kind.into());
                 }
                 path_elements.push(Ident::from_nonstatic(decl.name()));
-                let path_const = dm::constants::Pop::from(path_elements.into_boxed_slice());
+                let path_const = dm::constants::Pop::from(AbsolutePath::from_iter(path_elements));
                 Analysis {
                     static_ty: StaticType::None,
                     aset: assumption_set![Assumption::IsPath(true, real_type)],
                     value: Some(Constant::Prefab(Box::new(path_const))),
                     fix_hint: None,
                     is_impure: None,
+                    receiver_is_self: false,
                 }
             },
         }
@@ -2911,21 +3227,21 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
         operator: &str,
         local_vars: &mut HashMap<Ident, LocalVar<'o>>,
     ) -> Analysis<'o> {
-        if let Some(impurity) = rhs.is_impure {
-            if impurity {
-                self.env.impure_procs.insert_violator(
-                    self.proc_ref,
-                    &format!("{operator} done on non-local var"),
-                    location,
-                );
-            }
+        if let Some(impurity) = rhs.is_impure
+            && impurity
+        {
+            self.env.impure_procs.insert_violator(
+                self.proc_ref,
+                &format!("{operator} done on non-local var"),
+                location,
+            );
         }
         let typeerror = match rhs.static_ty {
             StaticType::None => return Analysis::empty(),
             StaticType::Type(typeref) => {
                 // Its been overloaded, assume they really know they want to do this
                 if let Some(proc) = typeref.get_proc(operator) {
-                    return self.visit_call(location, typeref, proc, &[], true, local_vars);
+                    return self.visit_call(location, typeref, proc, &[], true, false, local_vars);
                 }
                 typeref.get().pretty_path()
             },
@@ -2984,7 +3300,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 format!("Ambiguous `!` on left side of bitwise `{bit_op}` operator"),
             )
             .with_errortype("ambiguous_not_bitwise")
-            .set_severity(Severity::Warning)
+            .with_severity(Severity::Warning)
             .with_note(location, format!("Did you mean `!(x {bit_op} y)`?"))
             .with_note(location, format!("Did you mean `!x {bool_op} y`?"))
             .with_note(location, format!("Did you mean `~x {bit_op} y`?"))
@@ -3063,7 +3379,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 }
                 match &term.elem {
                     Term::Ident(flagname) => {
-                        if !valid_flags.iter().any(|&x| x == flagname) {
+                        if !valid_flags.iter().any(|&x| x == flagname.as_str()) {
                             error(location, format!("filter(type=\"{typevalue}\") called with invalid '{flagfieldname}' flag '{flagname}'"))
                                 .with_filter_args(location, typevalue)
                                 .register(self.context);
@@ -3085,6 +3401,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn visit_call(
         &mut self,
         location: Location,
@@ -3092,26 +3409,34 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
         proc: ProcRef<'o>,
         args: &'o [Expression],
         is_exact: bool,
+        inherit_receiver: bool,
         local_vars: &mut HashMap<Ident, LocalVar<'o>>,
     ) -> Analysis<'o> {
-        self.env.call_tree.entry(self.proc_ref).or_default().push((
-            proc,
-            location,
-            self.inside_newcontext != 0,
-        ));
-        if let Some((privateproc, true, decllocation)) = self.env.private.get_self_or_parent(proc) {
-            if self.ty != privateproc.ty() {
-                error(
-                    location,
-                    format!(
-                        "{} attempting to call private proc {}, types do not match",
-                        self.proc_ref, privateproc
-                    ),
-                )
-                .with_errortype("private_proc")
-                .with_note(decllocation, "prohibited by this private_proc annotation")
-                .register(self.context);
-            }
+        self.env
+            .call_tree
+            .entry(self.proc_ref)
+            .or_default()
+            .push(CallEdge {
+                proc,
+                location,
+                new_context: self.inside_newcontext != 0,
+                src,
+                is_exact,
+                inherit_receiver,
+            });
+        if let Some((privateproc, true, decllocation)) = self.env.private.get_self_or_parent(proc)
+            && self.ty != privateproc.ty()
+        {
+            error(
+                location,
+                format!(
+                    "{} attempting to call private proc {}, types do not match",
+                    self.proc_ref, privateproc
+                ),
+            )
+            .with_errortype("private_proc")
+            .with_note(decllocation, "prohibited by this private_proc annotation")
+            .register(self.context);
         }
 
         // identify and register kwargs used
@@ -3132,54 +3457,53 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                     lhs,
                     rhs,
                 } => {
-                    if let Some(term) = lhs.as_term() {
-                        if let Some(name) = term.as_kwarg_key() {
-                            // Don't visit_expression the kwarg key.
-                            any_kwargs_yet = true;
-                            this_kwarg = Some(name);
-                            argument_value = rhs;
+                    if let Some(term) = lhs.as_term()
+                        && let Some(name) = term.as_kwarg_key()
+                    {
+                        // Don't visit_expression the kwarg key.
+                        any_kwargs_yet = true;
+                        this_kwarg = Some(name);
+                        argument_value = rhs;
 
-                            // Check that that kwarg actually exists.
-                            if !proc.parameters.iter().any(|p| p.name == *name) {
-                                // Search for a child proc that does have this keyword argument.
-                                let mut error = error(
+                        // Check that that kwarg actually exists.
+                        if !proc.parameters.iter().any(|p| p.name == *name) {
+                            // Search for a child proc that does have this keyword argument.
+                            let mut error =
+                                error(location, format!("bad keyword argument {name:?} to {proc}"));
+                            proc.recurse_children(&mut |child_proc| {
+                                if child_proc.ty() == proc.ty() {
+                                    return;
+                                }
+                                if child_proc.parameters.iter().any(|p| p.name == *name) {
+                                    error.add_note(
+                                        child_proc.location,
+                                        format!("an override has this parameter: {child_proc}"),
+                                    );
+                                }
+                            });
+                            error.register(self.context);
+                        } else if !is_exact {
+                            // If it does, mark it as "used".
+                            // Format with src/proc/foo here, rather than the
+                            // type the proc actually appears on, so that
+                            // calling /datum/foo() on a /datum/A won't
+                            // complain about /datum/B/foo().
+                            self.env
+                                .used_kwargs
+                                .entry(format!("{}/proc/{}", src, proc.name()))
+                                .or_insert_with(|| KwargInfo {
+                                    location: proc.location,
+                                    called_at: Default::default(),
+                                    bad_overrides_at: Default::default(),
+                                })
+                                .called_at
+                                // TODO: use a more accurate location
+                                .entry(Ident::from_nonstatic(name))
+                                .and_modify(|ca| ca.others += 1)
+                                .or_insert(CalledAt {
                                     location,
-                                    format!("bad keyword argument {name:?} to {proc}"),
-                                );
-                                proc.recurse_children(&mut |child_proc| {
-                                    if child_proc.ty() == proc.ty() {
-                                        return;
-                                    }
-                                    if child_proc.parameters.iter().any(|p| p.name == *name) {
-                                        error.add_note(
-                                            child_proc.location,
-                                            format!("an override has this parameter: {child_proc}"),
-                                        );
-                                    }
+                                    others: 0,
                                 });
-                                error.register(self.context);
-                            } else if !is_exact {
-                                // If it does, mark it as "used".
-                                // Format with src/proc/foo here, rather than the
-                                // type the proc actually appears on, so that
-                                // calling /datum/foo() on a /datum/A won't
-                                // complain about /datum/B/foo().
-                                self.env
-                                    .used_kwargs
-                                    .entry(format!("{}/proc/{}", src, proc.name()))
-                                    .or_insert_with(|| KwargInfo {
-                                        location: proc.location,
-                                        ..Default::default()
-                                    })
-                                    .called_at
-                                    // TODO: use a more accurate location
-                                    .entry(Ident::from_nonstatic(name))
-                                    .and_modify(|ca| ca.others += 1)
-                                    .or_insert(CalledAt {
-                                        location,
-                                        others: 0,
-                                    });
-                            }
                         }
                     }
                 },
@@ -3213,8 +3537,8 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
 
             let analysis = self.visit_expression(location, argument_value, None, local_vars);
             if let Some(kw) = this_kwarg {
-                param_name_map.insert(kw, analysis);
-                param_expr_map.insert(kw, argument_value);
+                param_name_map.insert(kw.as_str(), analysis);
+                param_expr_map.insert(kw.as_str(), argument_value);
             } else {
                 param_idx_map.insert(param_idx, analysis);
                 param_idx += 1;
@@ -3222,24 +3546,30 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
         }
 
         if proc.ty().is_root() && proc.name() == "astype" {
-            if let Some(type_val) = param_idx_map.get(&1) {
-                if let Some(Constant::Prefab(path)) = type_val.clone().value {
-                    let type_val = path
-                        .path
-                        .iter()
-                        .map(|x| "/".to_owned() + x)
-                        .collect::<Vec<_>>()
-                        .join("");
-
-                    if let Some(path) = self.objtree.find(&type_val) {
-                        return Analysis::from_static_type(path);
-                    }
-                }
+            if let Some(type_val) = param_idx_map.get(&1)
+                && let Some(Constant::Prefab(pop)) = &type_val.value
+                && let Some(path) = self.objtree.find(&pop.path.to_string())
+            {
+                return Analysis::from_static_type(path);
             }
 
             if let Some(type_val) = param_idx_map.get(&0) {
-                return Analysis::from(type_val.clone().static_ty);
+                return Analysis::from(type_val.static_ty.clone());
             }
+        }
+
+        if proc.is_builtin()
+            && args.is_empty()
+            && proc.name() == "Find"
+            && matches!(proc.ty().path.as_str(), "/list" | "/alist")
+        {
+            error(
+                location,
+                "list.Find() with no arguments searches for null, write Find(null) if that is intended",
+            )
+            .with_severity(Severity::Warning)
+            .with_errortype("empty_find")
+            .register(self.context);
         }
 
         // filter call checking
@@ -3277,8 +3607,8 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 .register(self.context);
                 return Analysis::empty();
             };
-            for arg in param_name_map.keys() {
-                if *arg != "type" && *arg != "name" && !arglist.contains(arg) {
+            for &arg in param_name_map.keys() {
+                if arg != "type" && arg != "name" && !arglist.contains(&arg) {
                     error(location, format!("filter(type=\"{typevalue}\") called with invalid keyword parameter '{arg}'"))
                         .with_filter_args(location, typevalue)
                         .register(self.context);
@@ -3286,18 +3616,17 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
             }
             if let Some((flagfieldname, exclusive, can_be_zero, valid_flags)) =
                 VALID_FILTER_FLAGS.get(typevalue)
+                && let Some(flagsvalue) = param_expr_map.get(flagfieldname)
             {
-                if let Some(flagsvalue) = param_expr_map.get(flagfieldname) {
-                    self.check_filter_flag(
-                        flagsvalue,
-                        *can_be_zero,
-                        location,
-                        typevalue,
-                        valid_flags,
-                        flagfieldname,
-                        *exclusive,
-                    );
-                }
+                self.check_filter_flag(
+                    flagsvalue,
+                    *can_be_zero,
+                    location,
+                    typevalue,
+                    valid_flags,
+                    flagfieldname,
+                    *exclusive,
+                );
             }
         }
 
@@ -3341,13 +3670,11 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
                 lhs,
                 rhs,
             } = arg
+                && let Some(term) = lhs.as_term()
+                && let Some(_name) = term.as_kwarg_key()
             {
-                if let Some(term) = lhs.as_term() {
-                    if let Some(_name) = term.as_kwarg_key() {
-                        // Don't visit_expression the kwarg key.
-                        argument_value = rhs;
-                    }
-                }
+                // Don't visit_expression the kwarg key.
+                argument_value = rhs;
             }
 
             self.visit_expression(location, argument_value, None, local_vars);
@@ -3360,7 +3687,7 @@ impl<'o, 's> AnalyzeProc<'o, 's> {
 
     fn global_builtin_returntype(&mut self, proc: ProcRef) -> StaticType<'o> {
         match proc.name() {
-            "argslist" => StaticType::plain_list(self.objtree),
+            "arglist" => StaticType::plain_list(self.objtree),
             "block" => StaticType::list_of_type(self.objtree, "/turf"),
             "bounds" => StaticType::list_of_type(self.objtree, "/atom"),
             "flist" => StaticType::plain_list(self.objtree),

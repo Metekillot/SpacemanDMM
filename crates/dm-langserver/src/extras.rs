@@ -1,13 +1,11 @@
 //! Extensions to the language server protocol.
 
-use dm::annotation::Annotation;
 use foldhash::HashMap;
 
-use lsp_types::TextDocumentPositionParams;
-use lsp_types::notification::*;
-use lsp_types::request::*;
 use lsp_types::SetTraceParams;
 use lsp_types::SymbolKind;
+use lsp_types::notification::*;
+use lsp_types::request::*;
 
 // ----------------------------------------------------------------------------
 // SetTrace variant that VSC sends
@@ -44,11 +42,13 @@ pub struct ObjectTreeParams {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ObjectTreeType {
     pub name: String,
+    /// The full type path, e.g. `/mob/living`. `name` is only the last segment.
+    pub path: String,
     pub kind: SymbolKind,
     pub location: Option<lsp_types::Location>,
-    pub vars: Option<Vec<ObjectTreeVar>>,
-    pub procs: Option<Vec<ObjectTreeProc>>,
-    pub children: Option<Vec<ObjectTreeType>>,
+    pub vars: Vec<ObjectTreeVar>,
+    pub procs: Vec<ObjectTreeProc>,
+    pub children: Vec<ObjectTreeType>,
     pub n_vars: usize,
     pub n_procs: usize,
     pub n_children: usize,
@@ -122,6 +122,7 @@ impl Request for QueryObjectTree {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QueryObjectTreeParams {
     pub path: String,
+    /// Return the whole subtree rather than one level of placeholders.
     pub recursive: Option<bool>,
     /// Include serialized ASTs: var expressions/constants and proc
     /// parameters/code.
@@ -159,37 +160,37 @@ pub struct StartDebuggerResult {
     pub port: u16,
 }
 
+// ----------------------------------------------------------------------------
+// Annotation queries
 pub enum QueryAnnotationTree {}
 impl Request for QueryAnnotationTree {
     const METHOD: &'static str = "experimental/dreammaker/queryAnnotation";
-    type Params = QueryAnnotationTreeParams;
+    type Params = lsp_types::TextDocumentPositionParams;
     type Result = QueryAnnotationTreeResult;
 }
 
-type QueryAnnotationTreeParams = TextDocumentPositionParams;
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QueryAnnotationTreeResult {
-    pub outputAnnotations: Option<Vec<AnnotationTuple<lsp_types::Location>>>,
+    #[serde(rename = "outputAnnotations")]
+    pub output_annotations: Option<Vec<AnnotationTuple>>,
 }
 
 pub enum QueryAnnotationRange {}
 impl Request for QueryAnnotationRange {
     const METHOD: &'static str = "experimental/dreammaker/queryAnnotationRange";
     type Params = QueryAnnotationRangeParams;
-    type Result = QueryAnnotationRangeResult;
+    type Result = QueryAnnotationTreeResult;
 }
 
-pub type QueryAnnotationRangeResult = QueryAnnotationTreeResult;
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QueryAnnotationRangeParams {
     pub text_document: lsp_types::TextDocumentIdentifier,
     pub range: lsp_types::Range,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-pub struct AnnotationTuple<Idx = lsp_types::Location> {
-    pub range: Idx,
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AnnotationTuple {
+    pub range: lsp_types::Location,
     /// A serialized `Annotation`, with any `dm::Location` inside it converted
     /// to an LSP `Location`.
     pub annotation: serde_json::Value,

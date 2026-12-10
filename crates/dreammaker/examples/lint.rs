@@ -1,17 +1,14 @@
 //! A very simple CLI binary which finds a `.dme` file in the current directory
 //! and prints all non-hint diagnostics from parsing the object tree and procs.
 
-extern crate dreammaker as dm;
+use dreammaker::{Context, Parser, Preprocessor, Severity};
 
 fn main() {
-    let mut context = dm::Context::default();
-    context.set_print_severity(Some(dm::Severity::Info));
-    let env = dm::detect_environment_default()
-        .expect("error detecting .dme")
-        .expect("no .dme found");
-    let pp = dm::preprocessor::Preprocessor::new(&context, env).expect("i/o error opening .dme");
-    let indents = dm::indents::IndentProcessor::new(&context, pp);
-    let mut parser = dm::parser::Parser::new(&context, indents);
+    let mut context = Context::default();
+    context.set_print_severity(Some(Severity::Info));
+    let env = context.configure_cli(std::env::args_os().nth(1).unwrap_or(".".into()));
+    let pp = context.unwrap(Preprocessor::new(&context, env.clone()));
+    let mut parser = Parser::new(&context, pp);
     parser.enable_procs();
     parser.parse_object_tree();
 }

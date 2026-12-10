@@ -2,7 +2,7 @@
 
 use foldhash::HashMap;
 use serde::{Deserialize, Serialize};
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::path::{Path, PathBuf};
 use std::{error, fmt, io};
 
@@ -16,18 +16,14 @@ use crate::config::Config;
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct FileId(u16);
 
-impl GetSize for FileId {}
-
-const FILEID_BUILTINS: FileId = FileId(0x0000);
-const FILEID_MIN: FileId = FileId(0x0001);
-const FILEID_MAX: FileId = FileId(0xfffe);
-const FILEID_BAD: FileId = FileId(0xffff);
-
-impl Default for FileId {
-    fn default() -> FileId {
-        FILEID_BAD
-    }
+impl FileId {
+    pub const BUILTINS: FileId = FileId(0x0000);
+    const MIN: FileId = FileId(0x0001);
+    const MAX: FileId = FileId(0xfffe);
+    pub const UNKNOWN: FileId = FileId(0xffff);
 }
+
+impl GetSize for FileId {}
 
 /// A registry mapping between file names and file IDs.
 #[derive(Debug, Default, Clone)]
@@ -41,29 +37,30 @@ pub struct FileList {
 /// A diagnostics context, tracking loaded files and any observed errors.
 #[derive(Debug, Default, Clone)]
 pub struct Context {
+    /// Configuration.
+    config: Config,
+    print_severity: Option<Severity>,
+    /// Mapping between [FileId] and [Path].
     files: FileList,
     /// A list of errors, warnings, and other diagnostics generated.
     errors: RefCell<Vec<DMError>>,
-    /// Warning config
-    config: Config,
-    print_severity: Option<Severity>,
-
-    io_time: std::cell::Cell<std::time::Duration>,
+    /// Time spent reading from disk during preprocessing.
+    io_time: Cell<std::time::Duration>,
 }
 
 impl FileList {
     /// Add a new file to the context and return its index.
-    pub fn register(&self, path: &Path) -> FileId {
+    fn register(&self, path: &Path) -> FileId {
         if let Some(id) = self.reverse_files.borrow().get(path).cloned() {
             return id;
         }
         let mut files = self.files.borrow_mut();
-        if files.len() > FILEID_MAX.0 as usize {
-            panic!("file limit of {} exceeded", FILEID_MAX.0);
+        if files.len() > FileId::MAX.0 as usize {
+            panic!("file limit of {} exceeded", FileId::MAX.0);
         }
         let len = files.len() as u16;
         files.push(path.to_owned());
-        let id = FileId(len + FILEID_MIN.0);
+        let id = FileId(len + FileId::MIN.0);
         self.reverse_files.borrow_mut().insert(path.to_owned(), id);
         id
     }
@@ -76,10 +73,10 @@ impl FileList {
     /// Look up a file path by its index returned from `register_file`.
     pub fn get_path(&self, file: FileId) -> Ref<'_, Path> {
         let files = self.files.borrow();
-        if file == FILEID_BUILTINS {
+        if file == FileId::BUILTINS {
             return Ref::map(files, |_| Path::new("(builtins)"));
         }
-        let idx = (file.0 - FILEID_MIN.0) as usize;
+        let idx = (file.0 - FileId::MIN.0) as usize;
         if idx > files.len() {
             Ref::map(files, |_| Path::new("(unknown)"))
         } else {
@@ -87,6 +84,7 @@ impl FileList {
         }
     }
 
+    /// Iterate over known file paths.
     pub fn for_each<F: FnMut(&Path)>(&self, mut f: F) {
         for each in self.files.borrow().iter() {
             f(each);
@@ -96,80 +94,236 @@ impl FileList {
 
 impl Context {
     // ------------------------------------------------------------------------
-    // Files
-
-    /// Add a new file to the context and return its index.
-    pub fn register_file(&self, path: &Path) -> FileId {
-        self.files.register(path)
-    }
-
-    /// Look up a file's ID by its path, without inserting it.
-    pub fn get_file(&self, path: &Path) -> Option<FileId> {
-        self.files.get_id(path)
-    }
-
-    /// Look up a file path by its index returned from `register_file`.
-    pub fn file_path(&self, file: FileId) -> Ref<'_, Path> {
-        self.files.get_path(file)
-    }
-
-    /// Clone the file list of this Context but not its error list.
-    pub fn clone_file_list(&self) -> FileList {
-        self.files.clone()
-    }
-
-    pub fn file_list(&self) -> &FileList {
-        &self.files
-    }
-
-    // ------------------------------------------------------------------------
     // Configuration
-
-    pub fn force_config(&mut self, toml: &Path) {
-        match Config::read_toml(toml) {
-            Ok(config) => self.config = config,
-            Err(io_error) => {
-                let file = self.register_file(toml);
-                let (line, column) = io_error.line_col().unwrap_or((1, 1));
-                DMError::new(
-                    Location { file, line, column },
-                    "Error reading configuration file",
-                )
-                .with_boxed_cause(io_error.into_boxed_error())
-                .register(self);
-            },
-        }
-    }
-
-    pub fn autodetect_config(&mut self, dme: &Path) {
-        let toml = dme.parent().unwrap().join("SpacemanDMM.toml");
-        if toml.exists() {
-            self.force_config(&toml);
-        }
-    }
-
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
 
     /// Set a severity at and above which errors will be printed immediately.
     pub fn set_print_severity(&mut self, print_severity: Option<Severity>) {
         self.print_severity = print_severity;
     }
 
+    /// Get the configuration.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    #[doc(hidden)]
+    pub fn set_config(&mut self, config: Config) {
+        self.config = config;
+    }
+
+    /// Load configuration and detect root `.dme` file.
+    ///
+    /// The root may be one of:
+    /// - A directory, containing `SpacemanDMM.toml` or at least one `.dme` file.
+    /// - A `.toml` file. If it sets `environment` then that `.dme` is loaded, otherwise a sibling `.dme` is chosen.
+    /// - A `.dme` file. If it has a sibling `SpacemanDMM.toml` it is loaded, and `environment` is ignored.
+    ///
+    /// Returns the root `.dme` file name, or `Err` if none could be found.
+    pub fn configure(&mut self, root: &Path) -> Result<PathBuf, DMError> {
+        let dme: PathBuf;
+        if root.is_dir() {
+            // Root is a directory, so look for SpacemanDMM.toml and a .dme.
+            dme = self.configure_from_directory(root)?;
+        } else if let Some(ext) = root.extension()
+            && ext == "toml"
+        {
+            // Root is a .toml file, so load it and look for a .dme.
+            dme = self.configure_from_toml(root)?;
+        } else if let Some(ext) = root.extension()
+            && (ext == "dme" || ext == "dm")
+        {
+            // Root is a .dme file, so look for SpacemanDMM.toml.
+            dme = self.configure_from_dme(root);
+        } else {
+            let file = self.register_file(root);
+            return Err(DMError::new(
+                Location {
+                    file,
+                    line: 1,
+                    column: 1,
+                },
+                "root must be a .dme file, .toml file, or directory",
+            ));
+        }
+        // Remove `./` from the front of the `.dme` name in case `root` started with it.
+        Ok(dme.strip_prefix(".").map(Path::to_owned).unwrap_or(dme))
+    }
+
+    /// Like [configure][Self::configure] but exits on failure.
+    pub fn configure_cli(&mut self, root: impl AsRef<Path>) -> PathBuf {
+        let result = self.configure(root.as_ref());
+        self.unwrap(result)
+    }
+
+    /// Search for `SpacemanDMM.toml` neighboring the given `.dme` if present,
+    /// then force [Config::environment] to the given `.dme`.
+    ///
+    /// Returns the path to the `.dme` to use.
+    pub fn configure_from_dme(&mut self, dme: &Path) -> PathBuf {
+        // Set environment upfront.
+        let env = dme.strip_prefix(".").unwrap_or(dme).to_owned();
+        self.config.environment = Some(env.clone());
+        // Load adjacent `SpacemanDMM.toml` if present.
+        if let Some(parent) = dme.parent() {
+            _ = self.configure_from_directory(parent);
+        }
+        // Always override `config.environment`.
+        self.config.environment.insert(env).clone()
+    }
+
+    /// Search for `SpacemanDMM.toml` within the given directory, defaulting
+    /// [Config::environment] if absent by searching the given directory.
+    ///
+    /// Sensible CLI behavior is to `configure_from_directory(".".as_ref())`.
+    ///
+    /// Returns the path to the `.dme` to use.
+    pub fn configure_from_directory(&mut self, directory: &Path) -> Result<PathBuf, DMError> {
+        let toml = directory.join("SpacemanDMM.toml");
+        if toml.exists() {
+            self.configure_from_toml(&toml)
+        } else {
+            self.detect_environment(directory)
+        }
+    }
+
+    /// Load the given `.toml`, defaulting [Config::environment] if absent by
+    /// searching its neighbors.
+    ///
+    /// Returns the path to the `.dme` to use.
+    pub fn configure_from_toml(&mut self, toml: &Path) -> Result<PathBuf, DMError> {
+        let file = self.register_file(toml);
+        match Config::read_toml(file, toml) {
+            Ok(config) => {
+                // Override .toml file's `environment` with already-configured
+                // environment if set by `configure_from_dme` above.
+                let env = self.config.environment.take();
+                self.config = config;
+                self.config.environment = env.or(self.config.environment.take());
+            },
+            Err(err) => err.register(self),
+        }
+        if let Some(parent) = toml.parent() {
+            self.detect_environment(parent)
+        } else {
+            match self.config.environment.clone() {
+                Some(env) => Ok(env),
+                None => {
+                    // Rare weird situation
+                    Err(DMError::new(
+                        Location {
+                            file,
+                            line: 1,
+                            column: 1,
+                        },
+                        "no .dme file detected: no `environment` set and no parent directory to search",
+                    ))
+                },
+            }
+        }
+    }
+
+    fn detect_environment(&mut self, directory: &Path) -> Result<PathBuf, DMError> {
+        match &self.config.environment {
+            Some(env) => {
+                // `environment` is set, so join `directory` with it.
+                let env = directory.join(env);
+                let env = env.strip_prefix(".").map(Path::to_owned).unwrap_or(env);
+                Ok(self.config.environment.insert(env).to_owned())
+            },
+            None => {
+                // No `environment` set, so search `directory` for it.
+                let directory = if directory == "" {
+                    ".".as_ref()
+                } else {
+                    directory
+                };
+
+                let file = self.register_file(directory);
+                let mut error = DMError::new(
+                    Location {
+                        file,
+                        line: 1,
+                        column: 1,
+                    },
+                    "no .dme file detected",
+                );
+                let mut warning = DMError::new(
+                    Location {
+                        file,
+                        line: 1,
+                        column: 1,
+                    },
+                    "to pick another .dme file, set `environment` in SpacemanDMM.toml, or try passing `-e`",
+                )
+                .with_severity(Severity::Info);
+                let mut best = None;
+                match std::fs::read_dir(directory) {
+                    Ok(read_dir) => {
+                        for (i, entry) in read_dir.enumerate() {
+                            let location = Location {
+                                file,
+                                line: (i + 1) as u32,
+                                column: 1,
+                            };
+                            match entry {
+                                Ok(entry) => {
+                                    let name = entry.file_name();
+                                    let utf8_name = name.to_string_lossy();
+                                    if !utf8_name.ends_with(".dme") {
+                                        continue;
+                                    }
+                                    // For determinism, pick the alphabetically first `.dme` file.
+                                    if let Some(best) = &mut best {
+                                        if name < *best {
+                                            warning
+                                                .add_note(location, format!("candidate: {best:?}"));
+                                            *best = name;
+                                        } else {
+                                            warning
+                                                .add_note(location, format!("candidate: {name:?}"));
+                                        }
+                                    } else {
+                                        best = Some(name);
+                                    }
+                                },
+                                Err(err) => {
+                                    error.add_note(location, err.to_string());
+                                },
+                            }
+                        }
+                    },
+                    Err(err) => error = error.with_cause(err),
+                }
+                if !warning.notes.is_empty() {
+                    self.register_error(warning);
+                }
+                match best {
+                    Some(best) => {
+                        let path = directory.join(best);
+                        let path = path.strip_prefix(".").map(Path::to_owned).unwrap_or(path);
+                        Ok(self.config.environment.insert(path).to_owned())
+                    },
+                    None => Err(error),
+                }
+            },
+        }
+    }
+
     // ------------------------------------------------------------------------
-    // Additional diagnostics
+    // Files
 
-    pub fn reset_io_time(&self) {
-        self.io_time.take();
+    pub fn files(&self) -> &FileList {
+        &self.files
     }
 
-    pub fn add_io_time(&self, add: std::time::Duration) {
-        self.io_time.set(self.io_time.get() + add);
+    /// Add a new file to the context and return its index.
+    pub fn register_file(&self, path: &Path) -> FileId {
+        self.files.register(path)
     }
 
-    pub fn get_io_time(&self) -> std::time::Duration {
-        self.io_time.get()
+    /// Look up a file path by its index returned from `register_file`.
+    pub fn file_path(&self, file: FileId) -> Ref<'_, Path> {
+        self.files.get_path(file)
     }
 
     // ------------------------------------------------------------------------
@@ -184,14 +338,33 @@ impl Context {
         if !self.config.registerable_error(&error) {
             return;
         }
-        if let Some(print_severity) = self.print_severity {
-            if error.severity() <= print_severity {
-                let stderr = termcolor::StandardStream::stderr(termcolor::ColorChoice::Auto);
-                self.pretty_print_error(&mut stderr.lock(), &error)
-                    .expect("error writing to stderr");
-            }
+        if let Some(print_severity) = self.print_severity
+            && error.severity() <= print_severity
+        {
+            let stderr = termcolor::StandardStream::stderr(termcolor::ColorChoice::Auto);
+            self.pretty_print_error(&mut stderr.lock(), &error)
+                .expect("error writing to stderr");
         }
         self.errors.borrow_mut().push(error);
+    }
+
+    /// Like [Result::unwrap], but pretty-prints the DMError and exits, for CLI use.
+    pub fn unwrap<T>(&self, result: Result<T, DMError>) -> T {
+        match result {
+            Ok(ok) => ok,
+            Err(error) => {
+                let stderr = termcolor::StandardStream::stderr(termcolor::ColorChoice::Auto);
+                let stderr = &mut stderr.lock();
+                for err in self.errors().iter() {
+                    // Don't double-print errors which would have been printed immediately.
+                    if self.print_severity.is_none_or(|p| err.severity > p) {
+                        _ = self.pretty_print_error(stderr, err);
+                    }
+                }
+                self.pretty_print_error(stderr, &error).unwrap();
+                std::process::exit(1);
+            },
+        }
     }
 
     /// Access the list of diagnostics generated so far.
@@ -226,7 +399,7 @@ impl Context {
 
         for note in error.notes().iter() {
             if note.location == error.location {
-                writeln!(w, "- {}", note.description,)?;
+                writeln!(w, "- {}", note.description)?;
             } else if note.location.file == error.location.file {
                 writeln!(
                     w,
@@ -280,13 +453,28 @@ impl Context {
             panic!("there were parse errors");
         }
     }
+
+    // ------------------------------------------------------------------------
+    // Additional diagnostics
+
+    pub fn reset_io_time(&self) {
+        self.io_time.take();
+    }
+
+    pub fn add_io_time(&self, add: std::time::Duration) {
+        self.io_time.set(self.io_time.get() + add);
+    }
+
+    pub fn get_io_time(&self) -> std::time::Duration {
+        self.io_time.get()
+    }
 }
 
 // ----------------------------------------------------------------------------
 // Location handling
 
 /// File, line, and column information for an error.
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Default, GetSize, Serialize, Deserialize)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, GetSize, Serialize, Deserialize)]
 pub struct Location {
     /// The index into the file table.
     pub file: FileId,
@@ -297,13 +485,17 @@ pub struct Location {
 }
 
 impl Location {
-    pub const fn builtins() -> Location {
-        Location {
-            file: FILEID_BUILTINS,
-            line: 1,
-            column: 1,
-        }
-    }
+    pub const BUILTINS: Location = Location {
+        file: FileId::BUILTINS,
+        line: 1,
+        column: 1,
+    };
+
+    pub const UNKNOWN: Location = Location {
+        file: FileId::UNKNOWN,
+        line: 1,
+        column: 1,
+    };
 
     /// Pack this Location for use in `u64`-keyed structures.
     pub fn pack(self) -> u64 {
@@ -317,7 +509,7 @@ impl Location {
         } else if self.line != 0 {
             self.column = !0;
             self.line -= 1;
-        } else if self.file == FILEID_BAD {
+        } else if self.file == FileId::UNKNOWN {
             // This file ID generally comes from using Location::default().
             // In that case hopefully it's a test or something, so just let it
             // stay 0:0.
@@ -337,7 +529,7 @@ impl Location {
     }
 
     pub fn is_builtins(self) -> bool {
-        self.file == FILEID_BUILTINS
+        self.file == FileId::BUILTINS
     }
 }
 
@@ -466,7 +658,7 @@ impl DMError {
         self.with_boxed_cause(Box::new(cause))
     }
 
-    pub fn set_severity(mut self, severity: Severity) -> DMError {
+    pub fn with_severity(mut self, severity: Severity) -> DMError {
         self.severity = severity;
         self
     }
@@ -544,7 +736,7 @@ impl fmt::Display for DMError {
         )?;
         for note in self.notes.iter() {
             if note.location == self.location {
-                write!(f, "\n- {}", note.description,)?;
+                write!(f, "\n- {}", note.description)?;
             } else {
                 write!(
                     f,

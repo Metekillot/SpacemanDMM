@@ -1,12 +1,14 @@
 //! The lexer/tokenizer.
 use std::borrow::Cow;
-use std::fmt;
+use std::fmt::{self, Write};
 use std::io::Read;
 use std::str::FromStr;
 
-use super::ast::Ident;
-use super::docs::*;
-use super::{Context, DMError, FileId, HasLocation, Location, Severity};
+use foldhash::HashSet;
+
+use crate::ast::Ident;
+use crate::docs::{CommentKind, DocComment, DocTarget};
+use crate::{Context, DMError, FileId, HasLocation, Location, Severity};
 
 macro_rules! table {
     (
@@ -35,8 +37,8 @@ macro_rules! table {
             pub fn single_quoted(self) -> &'static str {
                 match self {
                     $(
-                        $enum_::$name => concat!("'", $literal, "'"),
-                        $($enum_::$close => concat!("'", $literal, "'"),)*
+                        $enum_::$name => concat!("`", $literal, "`"),
+                        $($enum_::$close => concat!("`", $literal, "`"),)*
                     )*
                 }
             }
@@ -255,15 +257,15 @@ pub enum Token {
     /// A raw identifier or keyword. Indicates whether it is followed by whitespace.
     Ident(Ident, bool),
     /// A string literal with no interpolation.
-    String(String),
+    String(Ident, StringKind),
     /// The opening portion of an interpolated string. Followed by an expression.
-    InterpStringBegin(String),
+    InterpStringBegin(Ident),
     /// An internal portion of an interpolated string. Preceded and followed by an expression.
-    InterpStringPart(String),
+    InterpStringPart(Ident),
     /// The closing portion of an interpolated string. Preceded by an expression.
-    InterpStringEnd(String),
+    InterpStringEnd(Ident),
     /// A resource literal, referring to a filename.
-    Resource(String),
+    Resource(Box<str>),
     /// An integer literal.
     Int(i32),
     /// A floating-point literal.
@@ -272,17 +274,108 @@ pub enum Token {
     DocComment(DocComment),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StringKind {
+    Normal,
+    Document,
+    Raw,
+    WholeLine,
+}
+
+/// Get a [Token] from Rust tokens, for use in consts and patterns.
+#[macro_export]
+#[rustfmt::skip]
+macro_rules! Token {
+    // Punctuation.
+    ['\t'] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Tab) };
+    ['\n'] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Newline) };
+    [' '] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Space) };
+    [!] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Not) };
+    [!=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::NotEq) };
+    ['"'] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::DoubleQuote) };
+    [#] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Hash) };
+    [# #] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::TokenPaste) };
+    [%] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Mod) };
+    [%%] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::FloatMod) };
+    [%%=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::FloatModAssign) };
+    [%=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::ModAssign) };
+    [&] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::BitAnd) };
+    [&&] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::And) };
+    [&&=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::AndAssign) };
+    [&=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::BitAndAssign) };
+    ['\''] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::SingleQuote) };
+    ['('] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::LParen) };
+    [')'] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::RParen) };
+    [*] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Mul) };
+    [**] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Pow) };
+    [*=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::MulAssign) };
+    [+] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Add) };
+    [++] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::PlusPlus) };
+    [+=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::AddAssign) };
+    [,] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Comma) };
+    [-] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Sub) };
+    [--] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::MinusMinus) };
+    [-=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::SubAssign) };
+    [.] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Dot) };
+    [..] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Super) };
+    [...] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Ellipsis) };
+    [/] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Slash) };
+    [/ *] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::BlockComment) };
+    [/ /] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::LineComment) };
+    [/=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::DivAssign) };
+    [:] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Colon) };
+    [CloseColon] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::CloseColon) };
+    [::] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Scope) };
+    [:=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::AssignInto) };
+    [;] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Semicolon) };
+    [<] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Less) };
+    [<<] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::LShift) };
+    [<<=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::LShiftAssign) };
+    [<=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::LessEq) };
+    [<=>] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::LessOrGreater) };
+    [<>] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::LessGreater) };
+    [=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Assign) };
+    [==] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Eq) };
+    [>] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Greater) };
+    [>=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::GreaterEq) };
+    [>>] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::RShift) };
+    [>>=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::RShiftAssign) };
+    [?] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::QuestionMark) };
+    [?.] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::SafeDot) };
+    [?:] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::SafeColon) };
+    [?'['] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::SafeLBracket) };
+    ['['] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::LBracket) };
+    [']'] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::RBracket) };
+    [^] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::BitXor) };
+    [^=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::BitXorAssign) };
+    ['{'] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::LBrace) };
+    ['{''"'] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::BlockString) };
+    [|] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::BitOr) };
+    [|=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::BitOrAssign) };
+    [||] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Or) };
+    [||=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::OrAssign) };
+    ['}'] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::RBrace) };
+    [~] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::BitNot) };
+    [~!] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::NotEquiv) };
+    [~=] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::Equiv) };
+    [in] => { $crate::lexer::Token::Punct($crate::lexer::Punctuation::In) };
+}
+
+const _: () = assert!(std::mem::size_of::<Token>() <= 24);
+
 impl Token {
+    #[inline]
+    pub fn empty_string() -> Self {
+        Token::String(Default::default(), StringKind::Normal)
+    }
+
     /// Check whether this token should be separated from the previous one when
     /// pretty-printing.
     pub fn separate_from(&self, prev: &Token) -> bool {
         use self::Punctuation::*;
         // space-surrounded tokens
         for &each in &[self, prev] {
-            let p = match *each {
-                Token::Punct(p) => p,
-                _ => continue,
-            };
+            let Token::Punct(p) = *each else { continue };
             match p {
                 In | Eq | NotEq | Mod | FloatMod | And | BitAndAssign | AndAssign | Mul | Pow
                 | MulAssign | Add | AddAssign | Sub | SubAssign | DivAssign | Colon
@@ -295,7 +388,7 @@ impl Token {
 
         // space
         match (prev, self) {
-            (&Token::Ident(_, true), _) | (&Token::Punct(Comma), _) => true,
+            (&Token::Ident(_, true), _) | (&Token![,], _) => true,
             (&Token::Ident(..), &Token::Punct(_))
             | (&Token::Ident(..), &Token::InterpStringEnd(_))
             | (&Token::Ident(..), &Token::InterpStringPart(_))
@@ -303,6 +396,9 @@ impl Token {
             | (&Token::InterpStringBegin(_), &Token::Ident(..))
             | (&Token::InterpStringPart(_), &Token::Ident(..)) => false,
             (&Token::Ident(..), _) | (_, &Token::Ident(..)) => true,
+            // `//` and `/*` start comments, so they must be split out.
+            // Example: `10 / /datum::variable`
+            (&Token![/], &Token![/]) | (&Token![/], &Token![*]) => true,
             _ => false,
         }
     }
@@ -311,15 +407,12 @@ impl Token {
     pub fn is_whitespace(&self) -> bool {
         matches!(
             *self,
-            Token::Punct(Punctuation::Tab)
-                | Token::Punct(Punctuation::Newline)
-                | Token::Punct(Punctuation::Space)
-                | Token::Eof
+            Token!['\t'] | Token!['\n'] | Token![' '] | Token::Eof
         )
     }
 
     /// Check whether this token matches a given identifier.
-    pub fn is_ident(&self, ident: &str) -> bool {
+    pub fn is_ident(&self, ident: &Ident) -> bool {
         match *self {
             Token::Ident(ref i, _) => i == ident,
             _ => false,
@@ -330,7 +423,7 @@ impl Token {
         match self {
             Token::Eof => Cow::Borrowed("EOF"),
             Token::Punct(p) => Cow::Borrowed(p.single_quoted()),
-            _ => Cow::Owned(format!("'{self}'")),
+            _ => Cow::Owned(format!("`{self}`")),
         }
     }
 }
@@ -342,42 +435,70 @@ impl fmt::Display for Token {
             Eof => f.write_str("__EOF__"),
             Punct(p) => p.fmt(f),
             Ident(ref i, _) => f.write_str(i),
-            String(ref i) => Quote(i).fmt(f),
-            InterpStringBegin(ref i) => write!(f, "\"{i}["),
-            InterpStringPart(ref i) => write!(f, "]{i}["),
-            InterpStringEnd(ref i) => write!(f, "]{i}\""),
+            String(ref i, kind) => quote(i, kind).fmt(f),
+            InterpStringBegin(ref i) => write!(f, "\"{}[", escape_ish(i)),
+            InterpStringPart(ref i) => write!(f, "]{}[", escape_ish(i)),
+            InterpStringEnd(ref i) => write!(f, "]{}\"", escape_ish(i)),
             Resource(ref i) => write!(f, "'{i}'"),
-            Int(i) => FormatFloat(i as f32).fmt(f),
-            Float(i) => FormatFloat(i).fmt(f),
+            Int(i) => format_float(i as f32).fmt(f),
+            Float(i) => format_float(i).fmt(f),
             DocComment(ref c) => c.fmt(f),
         }
     }
 }
 
-/// Formatting helper to quote a string according to DM's rules.
-///
-/// Assumes that escapes within the string have NOT been parsed
-pub struct Quote<'a>(pub &'a str);
-
-impl<'a> fmt::Display for Quote<'a> {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let s = self.0;
-        if s.contains("\"}") {
-            write!(f, "@@{s}@")
-        } else if s.contains('"') || s.contains('\n') {
-            write!(f, "{{\"{s}\"}}")
-        } else {
-            write!(f, "\"{s}\"")
-        }
+impl AsRef<Token> for Token {
+    fn as_ref(&self) -> &Token {
+        self
     }
 }
 
-/// Formatting helper to format a float according to DM's rules.
-pub struct FormatFloat(pub f32);
+/// Formatting helper to quote a string according to DM's rules.
+///
+/// Assumes that escapes within the string have NOT been parsed.
+pub fn quote<'a>(s: &'a str, kind: StringKind) -> impl fmt::Display + 'a {
+    fmt::from_fn(move |f| {
+        match kind {
+            StringKind::Normal => write!(f, "\"{s}\""),
+            StringKind::Document => write!(f, "{{\"{s}\"}}"),
+            StringKind::Raw => {
+                // Pick first character from this list that isn't in the string.
+                const SINGLE_CHARS: &str = "\"'`^@#!$%&=+|/";
+                let mut unused_chars = SINGLE_CHARS.chars().collect::<HashSet<_>>();
+                for char in s.chars() {
+                    unused_chars.remove(&char);
+                }
+                for char in SINGLE_CHARS.chars() {
+                    if unused_chars.contains(&char) {
+                        return write!(f, "@{char}{s}{char}");
+                    }
+                }
+                // TODO: could quote into @(xyz)...(xyz) or add more characters above
+                panic!("raw string unquotable")
+            },
+            StringKind::WholeLine => f.write_str(s),
+        }
+    })
+}
 
-impl fmt::Display for FormatFloat {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let n = self.0;
+/// Escape not-already-escaped `"` and LF characters, but not `\` or other sequences.
+fn escape_ish<'a>(s: &'a str) -> impl fmt::Display + 'a {
+    fmt::from_fn(move |f| {
+        let mut prev = None;
+        for ch in s.chars() {
+            if matches!(ch, '"' | '\n') && !matches!(prev, Some('\\')) {
+                f.write_char('\\')?;
+            }
+            f.write_char(ch)?;
+            prev = Some(ch);
+        }
+        Ok(())
+    })
+}
+
+/// Formatting helper to format a float according to DM's rules.
+pub fn format_float(n: f32) -> impl fmt::Display {
+    fmt::from_fn(move |f| {
         if n.is_nan() {
             if n.is_sign_negative() {
                 f.write_str("-1.#IND")
@@ -409,38 +530,48 @@ impl fmt::Display for FormatFloat {
                 write!(f, "{n2}")
             }
         }
-    }
+    })
 }
 
 /// A token with a location attached.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocatedToken {
     /// Where the token starts.
-    pub location: Location,
-    /// Where the token ends, exclusive. Equal to `location` for tokens that
-    /// do not correspond to source text, such as the braces and semicolons
+    pub start: Location,
+    /// Where the token ends, exclusive. Equal to `start` for tokens that do
+    /// not correspond to source text, such as the braces and semicolons
     /// inserted by the indent processor.
     pub end: Location,
     pub token: Token,
 }
 
 impl LocatedToken {
-    /// A zero-width token at `location`.
+    /// A zero-width token at `start`.
     #[inline]
-    pub fn new(location: Location, token: Token) -> LocatedToken {
-        LocatedToken { location, end: location, token }
+    pub fn new(start: Location, token: Token) -> LocatedToken {
+        LocatedToken {
+            start,
+            end: start,
+            token,
+        }
     }
 
-    /// A token covering the source text `location..end`.
+    /// A token covering the source text `start..end`.
     #[inline]
-    pub fn with_end(location: Location, end: Location, token: Token) -> LocatedToken {
-        LocatedToken { location, end, token }
+    pub fn with_end(start: Location, end: Location, token: Token) -> LocatedToken {
+        LocatedToken { start, end, token }
     }
 
     /// Whether this token corresponds to source text.
     #[inline]
     pub fn has_width(&self) -> bool {
-        self.end != self.location
+        self.end != self.start
+    }
+}
+
+impl AsRef<Token> for LocatedToken {
+    fn as_ref(&self) -> &Token {
+        &self.token
     }
 }
 
@@ -480,6 +611,7 @@ pub fn from_utf8_or_latin1_borrowed(bytes: &[u8]) -> Cow<'_, str> {
 // Used to track nested string interpolations and know when they end.
 #[derive(Debug)]
 struct Interpolation {
+    kind: StringKind,
     end: &'static [u8],
     bracket_depth: usize,
 }
@@ -525,7 +657,7 @@ pub fn buffer_file(file: FileId, path: &std::path::Path) -> Result<Vec<u8>, DMEr
                 },
                 "i/o error opening file",
             )
-            .with_cause(error))
+            .with_cause(error));
         },
     };
 
@@ -620,10 +752,7 @@ impl<'a> Iterator for LocationTracker<'a> {
             self.location.column = 0;
         }
 
-        let ch = match self.inner.get(self.offset) {
-            Some(&ch) => ch,
-            None => return None,
-        };
+        let &ch = self.inner.get(self.offset)?;
         self.offset += 1;
 
         if ch == b'\n' {
@@ -806,7 +935,7 @@ impl<'ctx> Lexer<'ctx> {
         }
 
         comment.filter(|_| !comment_text.is_empty()).map(|mut c| {
-            c.text = from_utf8_or_latin1(comment_text);
+            c.text = from_utf8_or_latin1(comment_text).into();
             Token::DocComment(c)
         })
     }
@@ -844,7 +973,7 @@ impl<'ctx> Lexer<'ctx> {
                     self.error(
                         "backslash in line comment may be commenting out the following line",
                     )
-                    .set_severity(Severity::Warning)
+                    .with_severity(Severity::Warning)
                     .register(self.context);
                 }
                 backslash = false;
@@ -857,7 +986,7 @@ impl<'ctx> Lexer<'ctx> {
         }
 
         comment.map(|mut c| {
-            c.text = from_utf8_or_latin1(comment_text);
+            c.text = from_utf8_or_latin1(comment_text).into();
             Token::DocComment(c)
         })
     }
@@ -937,19 +1066,19 @@ impl<'ctx> Lexer<'ctx> {
             // Try to parse it as a float instead - this will catch numbers
             // that are formatted like integers but are out of the range of our
             // integer type.
-            if radix == 10 {
-                if let Ok(val) = f32::from_str(&buf) {
-                    let val_str = val.to_string();
-                    if val_str != buf {
-                        self.error(format!(
-                            "precision loss of integer constant: \"{buf}\" to {val}"
-                        ))
-                        .set_severity(Severity::Warning)
-                        .with_errortype("integer_precision_loss")
-                        .register(self.context);
-                    }
-                    return Token::Float(val);
+            if radix == 10
+                && let Ok(val) = f32::from_str(&buf)
+            {
+                let val_str = val.to_string();
+                if val_str != buf {
+                    self.error(format!(
+                        "precision loss of integer constant: \"{buf}\" to {val}"
+                    ))
+                    .with_severity(Severity::Warning)
+                    .with_errortype("integer_precision_loss")
+                    .register(self.context);
                 }
+                return Token::Float(val);
             }
             self.context.register_error(self.error(format!(
                 "bad base-{radix} integer \"{buf}\": {original_error}"
@@ -986,7 +1115,8 @@ impl<'ctx> Lexer<'ctx> {
             }
         }
         let ident = &self.input.inner[start..end];
-        (from_utf8_or_latin1_borrowed(ident).into_owned().into(), ws)
+        let ident = Ident::from_nonstatic_cow(from_utf8_or_latin1_borrowed(ident));
+        (ident, ws)
     }
 
     fn read_resource(&mut self) -> String {
@@ -1012,7 +1142,7 @@ impl<'ctx> Lexer<'ctx> {
         from_utf8_or_latin1(buf)
     }
 
-    fn read_string(&mut self, end: &'static [u8], interp_closed: bool) -> Token {
+    fn read_string(&mut self, kind: StringKind, end: &'static [u8], interp_closed: bool) -> Token {
         let start_loc = self.location();
         let mut buf = Vec::new();
         let mut backslash = false;
@@ -1020,13 +1150,10 @@ impl<'ctx> Lexer<'ctx> {
         let mut interp_opened = false;
 
         loop {
-            let ch = match self.next() {
-                Some(ch) => ch,
-                None => {
-                    self.context
-                        .register_error(DMError::new(start_loc, "unterminated string literal"));
-                    break;
-                },
+            let Some(ch) = self.next() else {
+                self.context
+                    .register_error(DMError::new(start_loc, "unterminated string literal"));
+                break;
             };
             if ch == end[idx] && !backslash {
                 idx += 1;
@@ -1062,6 +1189,7 @@ impl<'ctx> Lexer<'ctx> {
                 // `backslash` is false hereafter
                 b'[' => {
                     self.interp_stack.push(Interpolation {
+                        kind,
                         end,
                         bracket_depth: 1,
                     });
@@ -1073,12 +1201,12 @@ impl<'ctx> Lexer<'ctx> {
             }
         }
 
-        let string = from_utf8_or_latin1(buf);
+        let string = Ident::from(from_utf8_or_latin1(buf));
         match (interp_opened, interp_closed) {
             (true, true) => Token::InterpStringPart(string),
             (true, false) => Token::InterpStringBegin(string),
             (false, true) => Token::InterpStringEnd(string),
-            (false, false) => Token::String(string),
+            (false, false) => Token::String(string, kind),
         }
     }
 
@@ -1099,7 +1227,7 @@ impl<'ctx> Lexer<'ctx> {
                 break;
             }
         }
-        Token::String(from_utf8_or_latin1(buf))
+        Token::String(Ident::from(from_utf8_or_latin1(buf)), StringKind::Raw)
     }
 
     fn read_raw_string(&mut self) -> Token {
@@ -1108,7 +1236,7 @@ impl<'ctx> Lexer<'ctx> {
             // @<LF> - error
             Some(b'\n') | None => {
                 self.error("unterminated raw string").register(self.context);
-                Token::String(String::new())
+                Token::empty_string()
             },
             // @(<terminator string>)<string><terminator string> - no LF in contents
             Some(b'(') => {
@@ -1121,14 +1249,14 @@ impl<'ctx> Lexer<'ctx> {
                         None => {
                             self.error("unterminated raw string terminator")
                                 .register(self.context);
-                            return Token::String(String::new());
+                            return Token::empty_string();
                         },
                     }
                 }
                 if terminator.is_empty() {
                     self.error("empty raw string terminator")
                         .register(self.context);
-                    return Token::String(String::new());
+                    return Token::empty_string();
                 }
                 self.read_raw_string_inner(&terminator)
             },
@@ -1204,65 +1332,63 @@ impl<'ctx> Lexer<'ctx> {
             }
         }
     }
+
+    fn locate(&self, start: Location, token: Token) -> LocatedToken {
+        let is_newline = matches!(token, Token!['\n']);
+        LocatedToken {
+            start,
+            token,
+            end: {
+                let mut loc = self.location();
+                if is_newline {
+                    loc.line += 1;
+                    loc.column = 1;
+                } else if self.next.is_none() {
+                    loc.column += 1;
+                }
+                loc
+            },
+        }
+    }
 }
 
 impl<'ctx> Iterator for Lexer<'ctx> {
     type Item = LocatedToken;
 
     fn next(&mut self) -> Option<LocatedToken> {
-        let mut token = self.next_token()?;
-        // `input.location` is the position of the last character read. Every
-        // `put_back` returns the character just read, so if one is held, the
-        // token ends where that character starts; otherwise the last character
-        // read is the token's own, and the token ends one column after it.
-        // (A token ending in a newline thus ends at the start of the next
-        // line.) The synthesized final newline reads nothing and stays
-        // zero-width.
-        let end = if self.next.is_some() {
-            self.input.location
-        } else {
-            self.input.location.add_columns(1)
-        };
-        if end > token.location {
-            token.end = end;
-        }
-        Some(token)
-    }
-}
-
-impl<'ctx> Lexer<'ctx> {
-    fn next_token(&mut self) -> Option<LocatedToken> {
         use self::Punctuation::*;
-        use self::Token::*;
         let mut skip_newlines = false;
         let mut found_illegal = false;
         loop {
-            let first = match self.skip_ws(skip_newlines) {
-                Some(t) => t,
-                None => {
-                    // always end with a newline
-                    if !self.final_newline {
-                        self.final_newline = true;
-                        let mut location = self.location();
-                        location.column += 1;
-                        return Some(LocatedToken::new(
-                            location,
-                            Token::Punct(Punctuation::Newline),
-                        ));
-                    } else {
-                        return None;
-                    }
-                },
+            let Some(first) = self.skip_ws(skip_newlines) else {
+                // always end with a newline
+                if !self.final_newline {
+                    self.final_newline = true;
+                    let mut location = self.location();
+                    location.column += 1;
+                    return Some(LocatedToken::new(location, Token!['\n']));
+                } else {
+                    return None;
+                }
             };
+            let start = self.location();
             skip_newlines = false;
 
-            let loc = self.location();
-            let locate = |token| LocatedToken::new(loc, token);
+            macro_rules! locate {
+                ($t:expr) => {{
+                    let token = $t;
+                    self.locate(start, token)
+                }};
+            }
 
             if self.directive == Directive::Stringy {
                 self.directive = Directive::None;
                 self.put_back(Some(first));
-                return Some(locate(self.read_string(b"\n", false)));
+                return Some(locate!(self.read_string(
+                    StringKind::WholeLine,
+                    b"\n",
+                    false,
+                )));
             }
 
             let mut punct = self.read_punct(first);
@@ -1272,69 +1398,75 @@ impl<'ctx> Lexer<'ctx> {
             return match punct {
                 Some(Hash) if self.directive == Directive::None => {
                     self.directive = Directive::Hash;
-                    Some(locate(Punct(Hash)))
+                    Some(locate!(Token![#]))
                 },
                 Some(BlockComment) => {
                     if let Some(t) = self.skip_block_comments() {
-                        return Some(locate(t));
+                        return Some(locate!(t));
                     }
                     continue;
                 },
                 Some(LineComment) => {
                     if let Some(t) = self.skip_line_comment() {
-                        return Some(locate(t));
+                        return Some(locate!(t));
                     }
                     continue;
                 },
-                Some(SingleQuote) => Some(locate(Resource(self.read_resource()))),
-                Some(DoubleQuote) => Some(locate(self.read_string(b"\"", false))),
-                Some(BlockString) => Some(locate(self.read_string(b"\"}", false))),
+                Some(SingleQuote) => Some(locate!(Token::Resource(self.read_resource().into()))),
+                Some(DoubleQuote) => {
+                    Some(locate!(self.read_string(StringKind::Normal, b"\"", false)))
+                },
+                Some(BlockString) => Some(locate!(self.read_string(
+                    StringKind::Document,
+                    b"\"}",
+                    false,
+                ))),
                 Some(lbr @ LBracket | lbr @ SafeLBracket) => {
                     if let Some(interp) = self.interp_stack.last_mut() {
                         interp.bracket_depth += 1;
                     }
-                    Some(locate(Punct(lbr)))
+                    Some(locate!(Token::Punct(lbr)))
                 },
                 Some(RBracket) => {
                     if let Some(mut interp) = self.interp_stack.pop() {
                         interp.bracket_depth -= 1;
                         if interp.bracket_depth == 0 {
-                            return Some(locate(self.read_string(interp.end, true)));
+                            return Some(locate!(self.read_string(interp.kind, interp.end, true)));
                         }
                         self.interp_stack.push(interp);
                     }
                     self.close_allowed = true;
-                    Some(locate(Punct(RBracket)))
+                    Some(locate!(Token![']']))
                 },
                 Some(RParen) => {
                     self.close_allowed = true;
-                    Some(locate(Punct(RParen)))
+                    Some(locate!(Token![')']))
                 },
-                Some(v) => Some(locate(Punct(v))),
+                Some(v) => Some(locate!(Token::Punct(v))),
                 None => match first {
-                    b'0'..=b'9' => Some(locate(self.read_number(first))),
+                    b'0'..=b'9' => Some(locate!(self.read_number(first))),
                     b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
                         let (ident, ws) = self.read_ident(first);
                         if self.directive == Directive::Hash {
-                            if ident == "warn" || ident == "error" {
+                            if ident == ident!("warn") || ident == ident!("error") {
                                 self.directive = Directive::Stringy;
                             } else {
                                 self.directive = Directive::Ordinary;
                             }
                         }
                         // check keywords
-                        if ident == "in" {
-                            return Some(locate(Punct(In)));
+                        if ident == ident!("in") {
+                            return Some(locate!(Token![in]));
                         }
                         self.close_allowed = true;
-                        Some(locate(Ident(ident, ws)))
+                        Some(locate!(Token::Ident(ident, ws)))
                     },
                     b'\\' => {
                         self.at_line_head = false;
                         skip_newlines = true;
                         continue;
                     },
-                    b'@' => Some(locate(self.read_raw_string())),
+                    b'@' => Some(locate!(self.read_raw_string())),
                     _ => {
                         if !found_illegal {
                             let mut msg = format!("illegal byte 0x{first:x}");

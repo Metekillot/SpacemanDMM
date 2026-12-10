@@ -8,13 +8,13 @@ use std::{fmt, io};
 
 use foldhash::HashMap;
 
-use interval_tree::{range, IntervalTree};
+use interval_tree::{IntervalTree, range};
 
-use super::annotation::*;
-use super::ast::Ident;
-use super::docs::{CommentKind, DocCollection, DocComment, DocTarget};
-use super::lexer::*;
-use super::{Context, DMError, FileId, HasLocation, Location, Severity};
+use crate::annotation::{Annotation, AnnotationTree};
+use crate::ast::Ident;
+use crate::docs::{CommentKind, DocCollection, DocComment, DocTarget};
+use crate::lexer::{Lexer, LocatedToken, StringKind, Token};
+use crate::{Context, DMError, FileId, HasLocation, Location, Severity};
 
 /// The maximum recursion depth of macro expansion.
 const MAX_RECURSION_DEPTH: usize = 32;
@@ -22,63 +22,62 @@ const MAX_RECURSION_DEPTH: usize = 32;
 // ----------------------------------------------------------------------------
 // Macro representation and predefined macros
 
+/// The parameters and output of a macro.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Define {
-    Constant {
-        subst: Vec<Token>,
-        docs: Rc<DocCollection>,
-    },
-    Function {
-        params: Vec<Ident>,
-        subst: Vec<Token>,
-        variadic: bool,
-        docs: Rc<DocCollection>,
-    },
+pub struct Define {
+    pub location: Location,
+    pub docs: Rc<DocCollection>,
+    pub params: Vec<Ident>,
+    pub variadic: bool,
+    pub subst: Vec<Token>,
 }
 
 impl Define {
-    /// Get the documentation associated with this define.
-    pub fn docs(&self) -> &DocCollection {
-        match self {
-            Define::Constant { docs, .. } => docs,
-            Define::Function { docs, .. } => docs,
+    /// Construct a basic constant macro.
+    pub fn constant(location: Location, subst: Vec<Token>) -> Self {
+        Define {
+            location,
+            docs: Default::default(),
+            params: Default::default(),
+            variadic: false,
+            subst,
         }
     }
 
-    /// Get this define's substitution. May be empty.
-    pub fn substitution(&self) -> &[Token] {
-        match self {
-            Define::Constant { subst, .. } => subst,
-            Define::Function { subst, .. } => subst,
+    /// Construct a basic function macro.
+    pub fn function(location: Location, params: Vec<Ident>, subst: Vec<Token>) -> Self {
+        Define {
+            location,
+            docs: Default::default(),
+            params,
+            variadic: false,
+            subst,
         }
     }
 
-    pub fn display_with_name<'a>(&'a self, name: &'a str) -> impl fmt::Display + 'a {
-        NameAndDefine(name, self)
-    }
-}
+    /// Pretty-print the macro's name, parameters if applicable, and substitution.
+    pub fn display_with_name(&self, name: &str) -> impl fmt::Display {
+        fmt::from_fn(move |fmt| {
+            write!(fmt, "#define {}", name)?;
 
-struct NameAndDefine<'a>(&'a str, &'a Define);
-
-impl<'a> fmt::Display for NameAndDefine<'a> {
-    fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
-        write!(fmt, "#define {}", self.0)?;
-
-        if let Define::Function { params, .. } = self.1 {
-            fmt.write_str("(")?;
-            for (i, name) in params.iter().enumerate() {
-                if i > 0 {
-                    fmt.write_str(", ")?;
+            if !self.params.is_empty() {
+                fmt.write_str("(")?;
+                for (i, name) in self.params.iter().enumerate() {
+                    if i > 0 {
+                        fmt.write_str(", ")?;
+                    }
+                    fmt.write_str(name)?;
                 }
-                fmt.write_str(name)?;
+                if self.variadic {
+                    fmt.write_str("...")?;
+                }
+                fmt.write_str(")")?;
             }
-            fmt.write_str(")")?;
-        }
 
-        fmt.write_str("\n")?;
+            fmt.write_str("\n")?;
 
-        let subst = self.1.substitution();
-        crate::pretty_print(fmt, subst.iter().cloned(), false)
+            crate::pretty_print_inner(fmt, self.subst.iter(), false)
+        })
     }
 }
 
@@ -179,7 +178,7 @@ impl std::ops::DerefMut for DefineHistory {
 /// stack is exhausted.
 #[derive(Debug, Clone, Default)]
 pub struct DefineMap {
-    inner: HashMap<Ident, Vec<(Location, Define)>>,
+    inner: HashMap<Ident, Vec<Define>>,
 }
 
 impl DefineMap {
@@ -207,7 +206,7 @@ impl DefineMap {
     }
 
     /// Returns a reference to the value corresponding to the key.
-    pub fn get(&self, key: &str) -> Option<&(Location, Define)> {
+    pub fn get(&self, key: &str) -> Option<&Define> {
         self.inner.get(key).and_then(|v| v.last())
     }
 
@@ -215,27 +214,22 @@ impl DefineMap {
     ///
     /// Returns `None` if the key was not present, or its most recent location
     /// if it was.
-    pub fn insert(&mut self, key: Ident, value: (Location, Define)) -> Option<Location> {
+    pub fn insert(&mut self, key: Ident, value: Define) -> Option<Location> {
         let stack = self
             .inner
             .entry(key)
             .or_insert_with(|| Vec::with_capacity(1));
-        let result = stack.last().map(|&(loc, _)| loc);
+        let result = stack.last().map(|d| d.location);
         stack.push(value);
         result
     }
 
     /// Removes a key from the map, returning the value at the key if the key
     /// was previously in the map.
-    pub fn remove(&mut self, key: &str) -> Option<(Location, Define)> {
-        let (remove, result);
-        match self.inner.get_mut(key) {
-            None => return None,
-            Some(stack) => {
-                result = stack.pop();
-                remove = stack.is_empty();
-            },
-        }
+    pub fn remove(&mut self, key: &str) -> Option<Define> {
+        let stack = self.inner.get_mut(key)?;
+        let result = stack.pop();
+        let remove = stack.is_empty();
         if remove {
             self.inner.remove(key);
         }
@@ -245,8 +239,8 @@ impl DefineMap {
     /// Cut a DefineMap from the state of a DefineHistory at the given location.
     fn from_history(history: &InnerDefineHistory, location: Location) -> DefineMap {
         let mut map = DefineMap::default();
-        for (range, (name, define)) in history.range(range(location, location)) {
-            map.insert(name.clone(), (range.start, define.clone()));
+        for (_, (name, define)) in history.range(range(location, location)) {
+            map.insert(name.clone(), define.clone());
         }
         map
     }
@@ -314,11 +308,20 @@ impl<'ctx> Include<'ctx> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct IncludeStack<'ctx> {
     stack: Vec<Include<'ctx>>,
     /// Exclusive end of the last token yielded.
     last_end: Location,
+}
+
+impl Default for IncludeStack<'_> {
+    fn default() -> Self {
+        IncludeStack {
+            stack: Vec::new(),
+            last_end: Location::UNKNOWN,
+        }
+    }
 }
 
 impl<'ctx> IncludeStack<'ctx> {
@@ -440,7 +443,7 @@ impl<'ctx> HasLocation for Preprocessor<'ctx> {
         match self.include_stack.stack.last() {
             Some(Include::File { lexer, .. }) => lexer.location(),
             Some(&Include::Expansion { location, .. }) => location,
-            None => Location::default(),
+            None => Location::UNKNOWN,
         }
     }
 }
@@ -457,7 +460,7 @@ impl<'ctx> Preprocessor<'ctx> {
             env_file,
             include_stack: IncludeStack {
                 stack: vec![include],
-                last_end: Default::default(),
+                last_end: Location::UNKNOWN,
             },
             include_locations: Default::default(),
             multiple_locations: Default::default(),
@@ -468,9 +471,9 @@ impl<'ctx> Preprocessor<'ctx> {
             scripts: Default::default(),
             ifdef_stack: Default::default(),
             ifdef_history: Default::default(),
-            last_input_loc: Default::default(),
-            last_printable_input_loc: Default::default(),
-            last_input_end: Default::default(),
+            last_input_loc: Location::UNKNOWN,
+            last_printable_input_loc: Location::UNKNOWN,
+            last_input_end: Location::UNKNOWN,
             output: Default::default(),
             danger_idents: Default::default(),
             docs_in: Default::default(),
@@ -494,7 +497,7 @@ impl<'ctx> Preprocessor<'ctx> {
             env_file,
             include_stack: IncludeStack {
                 stack: vec![include],
-                last_end: Default::default(),
+                last_end: Location::UNKNOWN,
             },
             include_locations: Default::default(),
             multiple_locations: Default::default(),
@@ -505,9 +508,9 @@ impl<'ctx> Preprocessor<'ctx> {
             scripts: Default::default(),
             ifdef_stack: Default::default(),
             ifdef_history: Default::default(),
-            last_input_loc: Default::default(),
-            last_printable_input_loc: Default::default(),
-            last_input_end: Default::default(),
+            last_input_loc: Location::UNKNOWN,
+            last_printable_input_loc: Location::UNKNOWN,
+            last_input_end: Location::UNKNOWN,
             output: Default::default(),
             danger_idents: Default::default(),
             docs_in: Default::default(),
@@ -520,17 +523,17 @@ impl<'ctx> Preprocessor<'ctx> {
     pub fn finalize(mut self) -> DefineHistory {
         let mut i = 0;
         for (name, vector) in self.defines.inner.drain() {
-            for (start, define) in vector {
+            for define in vector {
                 // Give each define its own end column in order to avoid key
                 // collisions in the interval tree.
                 i += 1;
                 let end = Location {
-                    file: FileId::default(),
+                    file: FileId::UNKNOWN,
                     line: !0,
                     column: i,
                 };
                 self.history
-                    .insert(range(start, end), (name.clone(), define));
+                    .insert(range(define.location, end), (name.clone(), define));
             }
         }
         DefineHistory {
@@ -621,9 +624,11 @@ impl<'ctx> Preprocessor<'ctx> {
         }
     }
 
-    fn move_to_history(&mut self, name: Ident, previous: (Location, Define)) {
-        self.history
-            .insert(range(previous.0, self.last_input_loc), (name, previous.1));
+    fn move_to_history(&mut self, name: Ident, previous: Define) {
+        self.history.insert(
+            range(previous.location, self.last_input_loc),
+            (name, previous),
+        );
     }
 
     // ------------------------------------------------------------------------
@@ -644,10 +649,10 @@ impl<'ctx> Preprocessor<'ctx> {
         // pump real_next to fill output until we get a real newline on input
         let start = self.last_input_loc;
         while let Some(tok) = self.inner_next() {
-            self.last_input_loc = tok.location;
+            self.last_input_loc = tok.start;
             self.last_input_end = tok.end;
 
-            if let Token::Punct(Punctuation::Newline) = tok.token {
+            if let Token!['\n'] = tok.token {
                 break;
             }
 
@@ -663,16 +668,16 @@ impl<'ctx> Preprocessor<'ctx> {
             return Ok(false);
         }
 
-        let expr = crate::parser::parse_expression(self.context, start, self.output.drain(..))?;
-        Ok(
-            crate::constants::preprocessor_evaluate(
-                start,
-                expr,
-                &self.defines,
-                Some(self.context),
-            )?
-            .to_bool(),
-        )
+        let expr = self
+            .context
+            .parse_expression(start, self.output.drain(..))?;
+        Ok(crate::constants::preprocessor_evaluate(
+            start,
+            &expr,
+            &self.defines,
+            self.include_stack.top_file_path(),
+        )?
+        .to_bool())
     }
 
     fn evaluate(&mut self) -> bool {
@@ -725,7 +730,7 @@ impl<'ctx> Preprocessor<'ctx> {
             if !self.multiple_locations.contains_key(&file_id) {
                 Err(
                     DMError::new(self.last_input_loc, format!("duplicate #include {path:?}"))
-                        .set_severity(Severity::Warning)
+                        .with_severity(Severity::Warning)
                         .with_note(loc, "previously included here")
                         .with_errortype("duplicate_include"),
                 )
@@ -760,25 +765,31 @@ impl<'ctx> Preprocessor<'ctx> {
 
     #[allow(unreachable_code)]
     fn real_next(&mut self, read: Token, inside_condition: bool) -> Result<(), DMError> {
-        let mut _last_expected_loc = self.last_input_loc;
         macro_rules! next {
             () => {
                 match self.inner_next() {
-                    Some(x) => {
-                        _last_expected_loc = x.location;
-                        x.token
-                    },
+                    Some(x) => x.token,
                     None => return Err(self.error("unexpected EOF")),
                 }
             };
         }
         macro_rules! expect_token {
-            (($($i:ident),*) = $p:pat) => {
-                let ($($i,)*) = match next!() {
-                    $p => ($($i,)*),
-                    other => return Err(self.error(format!("unexpected token {:?}, expecting {}", other, stringify!($p))))
+            ($p:pat, $p2:pat) => {
+                let Some(lt) = self.inner_next() else {
+                    return Err(self.error("unexpected EOF"));
                 };
-            }
+                let $p = lt.token else {
+                    return Err(self.error(format!(
+                        "unexpected token {:?}, expecting {}",
+                        lt.token,
+                        stringify!($p)
+                    )));
+                };
+                let $p2 = lt.start;
+            };
+            ($p:pat) => {
+                expect_token!($p, _);
+            };
         }
 
         #[rustfmt::skip]
@@ -788,9 +799,9 @@ impl<'ctx> Preprocessor<'ctx> {
         ];
         let disabled = !inside_condition && self.is_disabled();
         match read {
-            Token::Punct(Punctuation::Hash) => {
+            Token![#] => {
                 // preprocessor directive, next thing ought to be an ident
-                expect_token!((ident) = Token::Ident(ident, _));
+                expect_token!(Token::Ident(ident, _));
                 match &ident[..] {
                     // ifdefs
                     "endif" => {
@@ -804,15 +815,15 @@ impl<'ctx> Preprocessor<'ctx> {
                         self.ifdef_stack.push(last.else_(self.last_input_loc));
                     },
                     "ifdef" => {
-                        expect_token!((define_name) = Token::Ident(define_name, _));
-                        expect_token!(() = Token::Punct(Punctuation::Newline));
+                        expect_token!(Token::Ident(define_name, _));
+                        expect_token!(Token!['\n']);
                         let enabled = self.is_defined(&define_name);
                         self.ifdef_stack
                             .push(Ifdef::new(self.last_input_loc, enabled));
                     },
                     "ifndef" => {
-                        expect_token!((define_name) = Token::Ident(define_name, _));
-                        expect_token!(() = Token::Punct(Punctuation::Newline));
+                        expect_token!(Token::Ident(define_name, _));
+                        expect_token!(Token!['\n']);
                         let enabled = !self.is_defined(&define_name);
                         self.ifdef_stack
                             .push(Ifdef::new(self.last_input_loc, enabled));
@@ -836,9 +847,8 @@ impl<'ctx> Preprocessor<'ctx> {
                     // include searches relevant paths for files
                     "include" if disabled => {},
                     "include" => {
-                        expect_token!((path_str) = Token::String(path_str));
-                        let include_loc = _last_expected_loc;
-                        expect_token!(() = Token::Punct(Punctuation::Newline));
+                        expect_token!(Token::String(path_str, _), include_loc);
+                        expect_token!(Token!['\n']);
                         let path = PathBuf::from(path_str.replace('\\', "/"));
 
                         for candidate in [
@@ -889,7 +899,7 @@ impl<'ctx> Preprocessor<'ctx> {
                             if let Some(annotations) = self.annotations.as_mut() {
                                 annotations.insert(
                                     include_loc..include_loc.add_columns(2 + path_str.len() as u16),
-                                    Annotation::Include { path: candidate.clone() },
+                                    Annotation::Include(candidate.clone()),
                                 );
                             }
 
@@ -902,7 +912,7 @@ impl<'ctx> Preprocessor<'ctx> {
                                         // A phantom newline keeps the include
                                         // directive being indented from making
                                         // the first line of the file indented.
-                                        self.push_output(Token::Punct(Punctuation::Newline));
+                                        self.push_output(Token!['\n']);
                                         self.include_stack.stack.push(include);
                                     },
                                     Err(e) => self.context.register_error(e),
@@ -923,7 +933,7 @@ impl<'ctx> Preprocessor<'ctx> {
                         // Skip to the end of the line, or else we'll catch
                         // stringify operators `#X` as unknown directives.
                         loop {
-                            if let Token::Punct(Punctuation::Newline) = next!() {
+                            if let Token!['\n'] = next!() {
                                 break;
                             }
                         }
@@ -933,13 +943,12 @@ impl<'ctx> Preprocessor<'ctx> {
                         let mut docs = DocCollection::default();
                         docs.extend(self.docs_in.drain(..).map(|x| x.1));
 
-                        expect_token!((define_name, ws) = Token::Ident(define_name, ws));
-                        let define_name_loc = _last_expected_loc;
+                        expect_token!(Token::Ident(define_name, ws), define_name_loc);
                         if let Some(annotations) = self.annotations.as_mut() {
                             annotations.insert(
                                 define_name_loc
                                     ..define_name_loc.add_columns(define_name.len() as u16),
-                                Annotation::MacroDefinition { ident: define_name.to_owned() },
+                                Annotation::MacroDefinition(define_name.to_owned()),
                             );
                         }
                         let mut params = Vec::new();
@@ -947,42 +956,42 @@ impl<'ctx> Preprocessor<'ctx> {
                         let mut variadic = false;
                         'outer: {
                             match next!() {
-                                Token::Punct(Punctuation::LParen) if !ws => {
+                                Token!['('] if !ws => {
                                     loop {
                                         if variadic {
                                             return Err(self.error("only the last parameter of a macro may be variadic"));
                                         }
                                         match next!() {
                                             Token::Ident(name, _) => params.push(name),
-                                            Token::Punct(Punctuation::Ellipsis) => {
+                                            Token![...] => {
                                                 params.push(ident!("__VA_ARGS__")); // default
                                                 variadic = true;
                                             },
                                             _ => {
                                                 return Err(self.error(
                                                     "malformed macro parameters, expected name",
-                                                ))
+                                                ));
                                             },
                                         }
                                         match next!() {
-                                            Token::Punct(Punctuation::Comma) => {},
-                                            Token::Punct(Punctuation::RParen) => break,
-                                            Token::Punct(Punctuation::Ellipsis) => {
+                                            Token![,] => {},
+                                            Token![')'] => break,
+                                            Token![...] => {
                                                 variadic = true;
                                                 match next!() {
-                                                    Token::Punct(Punctuation::RParen) => break,
+                                                    Token![')'] => break,
                                                     _ => return Err(self.error("only the last parameter of a macro may be variadic"))
                                                 }
                                             },
                                             _ => {
                                                 return Err(self.error(
                                                     "malformed macro parameters, expected comma",
-                                                ))
+                                                ));
                                             },
                                         }
                                     }
                                 },
-                                Token::Punct(Punctuation::Newline) => break 'outer,
+                                Token!['\n'] => break 'outer,
                                 Token::DocComment(doc) => {
                                     if doc.target != DocTarget::EnclosingItem {
                                         let message = match doc.kind {
@@ -994,7 +1003,7 @@ impl<'ctx> Preprocessor<'ctx> {
                                             },
                                         };
                                         self.error(message)
-                                            .set_severity(Severity::Hint)
+                                            .with_severity(Severity::Hint)
                                             .register(self.context);
                                     }
                                     docs.push(doc);
@@ -1005,15 +1014,19 @@ impl<'ctx> Preprocessor<'ctx> {
                             }
                             loop {
                                 match next!() {
-                                    Token::Punct(Punctuation::Newline) => break 'outer,
+                                    Token!['\n'] => break 'outer,
                                     Token::DocComment(doc) => {
                                         if doc.target != DocTarget::EnclosingItem {
                                             let message = match doc.kind {
-                                                CommentKind::Block => "after a #define, should be `/*!` instead of `/**`",
-                                                CommentKind::Line => "after a #define, should be `//!` instead of `///`",
+                                                CommentKind::Block => {
+                                                    "after a #define, should be `/*!` instead of `/**`"
+                                                },
+                                                CommentKind::Line => {
+                                                    "after a #define, should be `//!` instead of `///`"
+                                                },
                                             };
                                             self.error(message)
-                                                .set_severity(Severity::Hint)
+                                                .with_severity(Severity::Hint)
                                                 .register(self.context);
                                         }
                                         docs.push(doc);
@@ -1022,48 +1035,38 @@ impl<'ctx> Preprocessor<'ctx> {
                                 }
                             }
                         }
-                        let define = if params.is_empty() {
-                            Define::Constant {
-                                subst,
-                                docs: Rc::new(docs),
-                            }
-                        } else {
-                            Define::Function {
-                                params,
-                                subst,
-                                variadic,
-                                docs: Rc::new(docs),
-                            }
+                        let define = Define {
+                            location: define_name_loc,
+                            docs: Rc::new(docs),
+                            params,
+                            variadic,
+                            subst,
                         };
                         // DEBUG can only be defined in the root .dme file
-                        if define_name != "DEBUG" || self.in_environment() {
-                            if let Some(previous_loc) = self
-                                .defines
-                                .insert(define_name.clone(), (define_name_loc, define))
-                            {
-                                // DM doesn't issue a warning for this, but it's usually a mistake, so let's.
-                                // FILE_DIR is handled specially and sometimes makes sense to define multiple times.
-                                if define_name != "FILE_DIR" {
-                                    DMError::new(
-                                        define_name_loc,
-                                        format!("macro redefined: {define_name}"),
-                                    )
-                                    .set_severity(Severity::Warning)
-                                    .with_note(
-                                        previous_loc,
-                                        format!("previous definition of {define_name}"),
-                                    )
-                                    .with_errortype("macro_redefined")
-                                    .register(self.context);
-                                }
-                            }
+                        if (define_name != ident!("DEBUG") || self.in_environment())
+                            && define_name != ident!("FILE_DIR")
+                            && let Some(previous_loc) =
+                                self.defines.insert(define_name.clone(), define)
+                        {
+                            // DM doesn't issue a warning for this, but it's usually a mistake, so let's.
+                            // FILE_DIR is handled specially and sometimes makes sense to define multiple times.
+                            DMError::new(
+                                define_name_loc,
+                                format!("macro redefined: {define_name}"),
+                            )
+                            .with_severity(Severity::Warning)
+                            .with_note(
+                                previous_loc,
+                                format!("previous definition of {define_name}"),
+                            )
+                            .with_errortype("macro_redefined")
+                            .register(self.context);
                         }
                     },
                     "undef" if disabled => {},
                     "undef" => {
-                        expect_token!((define_name) = Token::Ident(define_name, _));
-                        let define_name_loc = _last_expected_loc;
-                        expect_token!(() = Token::Punct(Punctuation::Newline));
+                        expect_token!(Token::Ident(define_name, _), define_name_loc);
+                        expect_token!(Token!['\n']);
                         if let Some(previous) = self.defines.remove(&define_name) {
                             self.move_to_history(define_name, previous);
                         } else {
@@ -1072,23 +1075,23 @@ impl<'ctx> Preprocessor<'ctx> {
                                 format!("macro undefined while not defined: {define_name}"),
                             )
                             .with_errortype("macro_undefined_no_definition")
-                            .set_severity(Severity::Warning)
+                            .with_severity(Severity::Warning)
                             .register(self.context);
                         }
                     },
                     "warn" if disabled => {},
                     "warn" => {
-                        expect_token!((text) = Token::String(text));
+                        expect_token!(Token::String(text, StringKind::WholeLine));
                         DMError::new(
                             self.last_input_loc,
                             format!("#{} {}", ident, text.trim_end_matches(['\r', '\n'])),
                         )
-                        .set_severity(Severity::Warning)
+                        .with_severity(Severity::Warning)
                         .register(self.context);
                     },
                     "error" if disabled => {},
                     "error" => {
-                        expect_token!((text) = Token::String(text));
+                        expect_token!(Token::String(text, StringKind::WholeLine));
                         self.context.register_error(DMError::new(
                             self.last_input_loc,
                             format!("#{} {}", ident, text.trim_end_matches(['\r', '\n'])),
@@ -1096,8 +1099,7 @@ impl<'ctx> Preprocessor<'ctx> {
                     },
                     "pragma" if disabled => {},
                     "pragma" => {
-                        expect_token!((text) = Token::Ident(text, _));
-                        let pragma_use_loc = _last_expected_loc;
+                        expect_token!(Token::Ident(text, _), pragma_use_loc);
                         if text.as_str() == "multiple" {
                             self.multiple_locations
                                 .insert(pragma_use_loc.file, pragma_use_loc);
@@ -1127,7 +1129,7 @@ impl<'ctx> Preprocessor<'ctx> {
                     },
                 }
                 // yield a newline
-                self.push_output(Token::Punct(Punctuation::Newline));
+                self.push_output(Token!['\n']);
                 return Ok(());
             },
             // anything other than directives may be ifdef'd out
@@ -1143,40 +1145,46 @@ impl<'ctx> Preprocessor<'ctx> {
                 }
 
                 // substitute special macros
-                if ident == "__FILE__" {
-                    self.annotate_macro(ident, Location::builtins(), None);
-                    for include in self.include_stack.stack.iter().rev() {
-                        if let Include::File { ref path, .. } = *include {
-                            self.push_output(Token::String(path.display().to_string()));
-                            return Ok(());
-                        }
-                    }
-                    self.push_output(Token::String(String::new()));
+                if *ident == ident!("__FILE__") {
+                    let path = self.include_stack.top_file_path().to_str().unwrap();
+                    let dm_path: String = cfg_select! {
+                        windows => path.replace("\\", "/"),
+                        _ => path.to_string()
+                    };
+                    let mut doc_collection = DocCollection::default();
+                    doc_collection.push(DocComment {
+                        kind: CommentKind::Line,
+                        target: DocTarget::FollowingItem,
+                        text: Box::new(dm_path.clone()),
+                    });
+                    self.annotate_macro(ident, Location::BUILTINS, Some(Rc::new(doc_collection)));
+                    self.push_output(Token::String(dm_path.into(), StringKind::Raw));
                     return Ok(());
-                } else if ident == "__LINE__" {
-                    self.annotate_macro(ident, Location::builtins(), None);
+                } else if *ident == ident!("__LINE__") {
+                    let mut doc_collection = DocCollection::default();
+                    doc_collection.push(DocComment {
+                        kind: CommentKind::Line,
+                        target: DocTarget::FollowingItem,
+                        text: self.last_input_loc.line.to_string().into(),
+                    });
+                    self.annotate_macro(ident, Location::BUILTINS, Some(Rc::new(doc_collection)));
                     self.push_output(Token::Int(self.last_input_loc.line as i32));
                     return Ok(());
                 }
 
                 // special case for inside a defined() call
                 if let Some(LocatedToken {
-                    token: Token::Punct(Punctuation::LParen),
-                    ..
+                    token: Token!['('], ..
                 }) = self.output.back()
+                    && let Some(idx) = self.output.len().checked_sub(2)
+                    && let Some(LocatedToken {
+                        token: Token::Ident(identname, _),
+                        ..
+                    }) = self.output.get(idx)
+                    && identname.as_str() == "defined"
                 {
-                    if let Some(idx) = self.output.len().checked_sub(2) {
-                        if let Some(LocatedToken {
-                            token: Token::Ident(identname, _),
-                            ..
-                        }) = self.output.get(idx)
-                        {
-                            if identname.as_str() == "defined" {
-                                self.push_output(Token::Ident(ident.to_owned(), whitespace));
-                                return Ok(());
-                            }
-                        }
-                    }
+                    self.push_output(Token::Ident(ident.to_owned(), whitespace));
+                    return Ok(());
                 }
 
                 // if it's a define, perform the substitution
@@ -1187,7 +1195,13 @@ impl<'ctx> Preprocessor<'ctx> {
                 }
 
                 match expansion {
-                    Some((location, Define::Constant { subst, docs })) => {
+                    Some(Define {
+                        location,
+                        docs,
+                        ref params,
+                        variadic: _,
+                        subst,
+                    }) if params.is_empty() => {
                         self.annotate_macro(ident, location, Some(docs));
                         self.include_stack.stack.push(Include::Expansion {
                             //name: ident.to_owned(),
@@ -1197,18 +1211,19 @@ impl<'ctx> Preprocessor<'ctx> {
                         });
                         return Ok(());
                     },
-                    Some((
+                    Some(Define {
                         location,
-                        Define::Function {
-                            ref params,
-                            ref subst,
-                            variadic,
-                            docs,
-                        },
-                    )) => {
+                        docs,
+                        ref params,
+                        ref subst,
+                        variadic,
+                    }) => {
                         // if it's not followed by an LParen, it isn't really a function call
-                        match next!() {
-                            Token::Punct(Punctuation::LParen) => {},
+                        let Some(after) = self.inner_next() else {
+                            return Err(self.error("unexpected EOF"));
+                        };
+                        match after.token {
+                            Token!['('] => {},
                             other => {
                                 self.push_output(Token::Ident(ident.to_owned(), false));
                                 match other {
@@ -1216,9 +1231,10 @@ impl<'ctx> Preprocessor<'ctx> {
                                     Token::InterpStringEnd(_) => self.in_interp_string -= 1,
                                     _ => {},
                                 }
+                                // The token after the name keeps its own span.
                                 self.output.push_back(LocatedToken::with_end(
-                                    _last_expected_loc,
-                                    self.include_stack.last_end,
+                                    after.start,
+                                    after.end,
                                     other,
                                 ));
                                 return Ok(());
@@ -1234,11 +1250,11 @@ impl<'ctx> Preprocessor<'ctx> {
                         loop {
                             let token = next!();
                             match token {
-                                Token::Punct(Punctuation::LParen) => {
+                                Token!['('] => {
                                     parens += 1;
                                     this_arg.push(token);
                                 },
-                                Token::Punct(Punctuation::RParen) => {
+                                Token![')'] => {
                                     if parens == 0 {
                                         args.push(this_arg);
                                         break;
@@ -1246,7 +1262,7 @@ impl<'ctx> Preprocessor<'ctx> {
                                     parens -= 1;
                                     this_arg.push(token);
                                 },
-                                Token::Punct(Punctuation::Comma) if parens == 0 => {
+                                Token![,] if parens == 0 => {
                                     args.push(this_arg);
                                     this_arg = Vec::new();
                                 },
@@ -1257,9 +1273,7 @@ impl<'ctx> Preprocessor<'ctx> {
                         // check for correct number of arguments
                         if variadic {
                             if args.len() > params.len() {
-                                let new_arg = args
-                                    .split_off(params.len() - 1)
-                                    .join(&Token::Punct(Punctuation::Comma));
+                                let new_arg = args.split_off(params.len() - 1).join(&Token![,]);
                                 args.push(new_arg);
                             } else if args.len() + 1 == params.len() {
                                 args.push(Vec::new());
@@ -1282,60 +1296,76 @@ impl<'ctx> Preprocessor<'ctx> {
                                     }
                                 },
                                 // token paste = concat two idents together, if at all possible
-                                Token::Punct(Punctuation::TokenPaste) => {
-                                    match (expansion.pop_back(), input.next()) {
-                                        (
-                                            Some(Token::Ident(first, ws1)),
-                                            Some(Token::Ident(param_name, ws)),
-                                        ) => match params.iter().position(|x| *x == param_name) {
-                                            Some(i) => {
-                                                let mut arg = args[i].iter().cloned();
-                                                match arg.next() {
-                                                    Some(Token::Ident(param_ident, ws)) => {
-                                                        expansion.push_back(Token::Ident(
-                                                            format!("{first}{param_ident}").into(),
-                                                            ws,
-                                                        ));
-                                                    },
-                                                    Some(Token::Int(param_int)) => expansion
-                                                        .push_back(Token::Ident(
-                                                            format!("{first}{param_int}").into(),
-                                                            ws,
-                                                        )),
-                                                    Some(other) => {
-                                                        expansion
-                                                            .push_back(Token::Ident(first, ws1));
-                                                        expansion.push_back(other);
-                                                    },
-                                                    None => {},
-                                                }
-                                                expansion.extend(arg);
+                                Token![# #] => {
+                                    fn token_paste(lhs: Option<Token>, rhs: Token) -> Vec<Token> {
+                                        let Some(lhs) = lhs else { return vec![rhs] };
+                                        match (lhs, rhs) {
+                                            // ident ## ident
+                                            (Token::Ident(first, _), Token::Ident(second, ws)) => {
+                                                vec![Token::Ident(
+                                                    format!("{first}{second}").into(),
+                                                    ws,
+                                                )]
                                             },
-                                            None => expansion.push_back(Token::Ident(
-                                                format!("{first}{param_name}").into(),
-                                                ws,
-                                            )),
-                                        },
-                                        (non_ident_first, Some(Token::Ident(second, ws))) => {
-                                            expansion.extend(non_ident_first);
-                                            match params.iter().position(|x| *x == second) {
-                                                Some(i) => {
-                                                    expansion.extend(args[i].iter().cloned())
+                                            // ident ## integer
+                                            (Token::Ident(first, _), Token::Int(second)) => {
+                                                vec![Token::Ident(
+                                                    format!("{first}{second}").into(),
+                                                    true,
+                                                )]
+                                            },
+                                            // TODO: integer ## integer, integer ## float, other weirdo cases
+                                            // no paste possible
+                                            (first, second) => {
+                                                vec![first, second]
+                                            },
+                                        }
+                                    }
+
+                                    match input.next() {
+                                        // If the token following ## is the name of a parameter:
+                                        Some(Token::Ident(param_name, _))
+                                            if let Some(param) =
+                                                params.iter().position(|x| *x == param_name) =>
+                                        {
+                                            // Paste the first token of the argument onto the last of the expansion.
+                                            let mut arg = args[param].iter().cloned();
+                                            match arg.next() {
+                                                Some(first_token_of_expansion) => {
+                                                    // Try to paste together the last token and the first token of the argument.
+                                                    let pasted = token_paste(
+                                                        expansion.pop_back(),
+                                                        first_token_of_expansion,
+                                                    );
+                                                    expansion.extend(pasted);
+                                                    // Include the rest of the argument.
+                                                    expansion.extend(arg);
                                                 },
                                                 None => {
-                                                    expansion.push_back(Token::Ident(second, ws))
+                                                    // https://www.byond.com/docs/ref/#/DM/preprocessor/define
+                                                    // "the replacement is empty", therefore "any preceding spaces and a comma (if found) will be removed"
+                                                    if let Some(Token![,]) = expansion.back() {
+                                                        expansion.pop_back();
+                                                    }
+                                                    if let Some(Token::Ident(_, ws)) =
+                                                        expansion.back_mut()
+                                                    {
+                                                        *ws = false;
+                                                    }
                                                 },
                                             }
                                         },
-                                        (non_ident_first, non_ident_second) => {
-                                            expansion.extend(non_ident_first);
-                                            expansion.extend(non_ident_second);
+                                        // Otherwise it's just some token:
+                                        Some(second) => {
+                                            // Paste that token onto the last token of the expansion.
+                                            let pasted = token_paste(expansion.pop_back(), second);
+                                            expansion.extend(pasted);
                                         },
+                                        None => {},
                                     }
-                                    // read the next ident and concat it into the previous ident
                                 },
                                 // hash = must be followed by a param name, stringify the whole argument
-                                Token::Punct(Punctuation::Hash) => match input.next() {
+                                Token![#] => match input.next() {
                                     Some(Token::Ident(argname, _)) => {
                                         match params.iter().position(|x| *x == argname) {
                                             Some(i) => {
@@ -1345,21 +1375,20 @@ impl<'ctx> Preprocessor<'ctx> {
                                                     if !string.is_empty() {
                                                         string.push(' ');
                                                     }
-                                                    let _e = write!(string, "{each}");
-                                                    #[cfg(debug_assertions)]
-                                                    {
-                                                        _e.unwrap();
-                                                    }
+                                                    _ = write!(string, "{each}");
                                                 }
-                                                expansion.push_back(Token::String(string));
+                                                expansion.push_back(Token::String(
+                                                    string.into(),
+                                                    StringKind::Raw,
+                                                ));
                                             },
                                             None => {
                                                 return Err(DMError::new(
                                                     self.last_input_loc,
                                                     format!(
-                                                "can't stringify non-argument ident {argname:?}"
-                                            ),
-                                                ))
+                                                        "can't stringify non-argument ident {argname:?}"
+                                                    ),
+                                                ));
                                             },
                                         }
                                     },
@@ -1367,13 +1396,13 @@ impl<'ctx> Preprocessor<'ctx> {
                                         return Err(DMError::new(
                                             self.last_input_loc,
                                             format!("can't stringify non-ident '{tok}'"),
-                                        ))
+                                        ));
                                     },
                                     None => {
                                         return Err(DMError::new(
                                             self.last_input_loc,
                                             "can't stringify EOF",
-                                        ))
+                                        ));
                                     },
                                 },
                                 _ => expansion.push_back(token),
@@ -1420,17 +1449,17 @@ impl<'ctx> Iterator for Preprocessor<'ctx> {
 
             if let Some(tok) = self.inner_next() {
                 // linting for https://www.byond.com/forum/?post=2072419
-                if !tok.token.is_whitespace() && tok.token != Token::Punct(Punctuation::Hash) {
-                    if tok.location.file != self.last_printable_input_loc.file
-                        || tok.location.line > self.last_printable_input_loc.line
+                if !tok.token.is_whitespace() && tok.token != Token![#] {
+                    if tok.start.file != self.last_printable_input_loc.file
+                        || tok.start.line > self.last_printable_input_loc.line
                     {
                         self.danger_idents.clear();
                     }
-                    self.last_printable_input_loc = tok.location;
+                    self.last_printable_input_loc = tok.start;
                 }
 
                 // update last_input_loc and attempt to process the input token
-                self.last_input_loc = tok.location;
+                self.last_input_loc = tok.start;
                 self.last_input_end = tok.end;
                 if let Err(e) = self.real_next(tok.token, false) {
                     self.context.register_error(e);
@@ -1445,4 +1474,3 @@ impl<'ctx> Iterator for Preprocessor<'ctx> {
         }
     }
 }
-

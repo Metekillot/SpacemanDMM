@@ -3,10 +3,10 @@
 
 use foldhash::HashMap;
 
-use dm::ast::*;
 use dm::constants::Constant;
 use dm::objtree::{ObjectTree, ProcRef};
 use dm::{DMError, Location};
+use dm::{ast::*, ident};
 
 use crate::{Analysis, StaticType};
 
@@ -93,7 +93,7 @@ impl<'o> TypeExpr<'o> {
             } => {
                 if let Some(analysis) = ec.get(name, *p_idx) {
                     if let Some(Constant::Prefab(ref pop)) = analysis.value {
-                        crate::static_type(ec.objtree, location, &pop.path)
+                        crate::static_type(ec.objtree, location, pop.path.as_slice())
                     } else {
                         Ok(StaticType::None)
                     }
@@ -202,7 +202,7 @@ impl<'o> TypeExprCompiler<'o> {
             Term::Expr(expr) => self.visit_expression(location, expr),
 
             Term::Prefab(fab) => {
-                let bits: Vec<_> = fab.path.iter().map(|segment| segment.ident.to_owned()).collect();
+                let bits: Vec<_> = fab.path.iter().map(|(_, name)| name.to_owned()).collect();
                 let ty = crate::static_type(self.objtree, location, &bits)?;
                 Ok(TypeExpr::from(ty))
             },
@@ -220,7 +220,7 @@ impl<'o> TypeExprCompiler<'o> {
         match rhs {
             // X[_] => static type of argument X with one /list stripped
             Follow::Index(_, expr) => match expr.as_term() {
-                Some(Term::Ident(name)) if name == "_" => match lhs {
+                Some(Term::Ident(name)) if *name == ident!("_") => match lhs {
                     TypeExpr::ParamTypepath {
                         name,
                         p_idx,
@@ -242,7 +242,7 @@ impl<'o> TypeExprCompiler<'o> {
             },
 
             // X.type => static type of argument X
-            Follow::Field(_, name) if name == "type" => match lhs {
+            Follow::Field(_, name) if *name == ident!("type") => match lhs {
                 TypeExpr::ParamTypepath {
                     name,
                     p_idx,

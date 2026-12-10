@@ -1,19 +1,20 @@
 //! The indentation processor.
 use std::collections::VecDeque;
 
-use crate::lexer::{LocatedToken, Punctuation, Token};
+use crate::lexer::{LocatedToken, Token};
 use crate::{Context, DMError, Location};
 
-/// Eliminates blank lines, parses and validates indentation, braces, and semicolons.
+/// Eliminates blank lines and parses and validates indentation, braces, and semicolons.
 ///
-/// After processing, no Newline, Tab, or Space tokens remain.
+/// After processing, no `Newline`, `Tab`, or `Space` tokens remain.
+///
+/// It is usually not necessary to construct an `IndentProcessor` manually, since
+/// [Parser][crate::Parser] uses it internally.
 pub struct IndentProcessor<'ctx, I> {
     context: &'ctx Context,
     inner: I,
 
     last_input_loc: Location,
-    /// Exclusive end of the token at `last_input_loc`.
-    last_input_end: Location,
     eol_location: Option<Location>,
     output: VecDeque<LocatedToken>,
 
@@ -36,8 +37,7 @@ where
         IndentProcessor {
             context,
             inner: inner.into_iter(),
-            last_input_loc: Location::default(),
-            last_input_end: Location::default(),
+            last_input_loc: Location::UNKNOWN,
             eol_location: None,
             output: VecDeque::new(),
             current: None,
@@ -48,23 +48,7 @@ where
     }
 
     #[inline]
-    fn inner_next(&mut self) -> Option<LocatedToken> {
-        self.inner.next()
-    }
-
-    /// Pass through the input token at `last_input_loc`.
-    #[inline]
     fn push(&mut self, tok: Token) {
-        self.output.push_back(LocatedToken::with_end(
-            self.last_input_loc,
-            self.last_input_end,
-            tok,
-        ));
-    }
-
-    /// Insert a zero-width token that has no source text.
-    #[inline]
-    fn push_synthetic(&mut self, tok: Token) {
         self.output
             .push_back(LocatedToken::new(self.last_input_loc, tok));
     }
@@ -77,25 +61,22 @@ where
         ));
     }
 
-    #[inline]
-    fn push_semicolon(&mut self) {
-        self.push_eol(Token::Punct(Punctuation::Semicolon));
-    }
+    fn real_next(&mut self, read: LocatedToken) {
+        self.last_input_loc = read.start;
 
-    fn real_next(&mut self, read: Token) {
         // handle whitespace
-        match read {
-            Token::Punct(Punctuation::Newline) => {
+        match read.token {
+            Token!['\n'] => {
                 if self.parentheses == 0 {
                     self.current_spaces = Some(0);
                 }
                 // semicolons are placed by the first token on the next line
                 if self.eol_location.is_none() {
-                    self.eol_location = Some(self.last_input_loc);
+                    self.eol_location = Some(read.start);
                 }
                 return;
             },
-            Token::Punct(Punctuation::Tab) | Token::Punct(Punctuation::Space) => {
+            Token!['\t'] | Token![' '] => {
                 if let Some(spaces) = self.current_spaces.as_mut() {
                     *spaces += 1;
                 }
@@ -105,12 +86,8 @@ where
         }
 
         // handle pre-existing braces
-        match read {
-            Token::Punct(Punctuation::LBrace) => self.current_spaces = None,
-            Token::Punct(Punctuation::RBrace) => {
-                self.current_spaces = None;
-            },
-            _ => {},
+        if let Token!['{'] | Token!['}'] = read.token {
+            self.current_spaces = None
         }
 
         // handle indentation
@@ -138,7 +115,7 @@ where
                             // hope that truncating division will approximate
                             // a sane situation.
                             DMError::new(
-                                self.last_input_loc,
+                                read.start,
                                 format!(
                                     "inconsistent indentation: {spaces} % {spaces_per_indent} != 0",
                                 ),
@@ -153,11 +130,11 @@ where
 
             if indents + 1 == new_indents {
                 // single indent
-                self.push_eol(Token::Punct(Punctuation::LBrace));
+                self.push_eol(Token!['{']);
             } else if indents < new_indents {
                 // multiple indent is an error, register it but let it work
                 DMError::new(
-                    self.last_input_loc,
+                    read.start,
                     format!(
                         "inconsistent multiple indentation: {} > 1",
                         new_indents - indents,
@@ -165,52 +142,51 @@ where
                 )
                 .register(self.context);
                 for _ in indents..new_indents {
-                    self.push_eol(Token::Punct(Punctuation::LBrace));
+                    self.push_eol(Token!['{']);
                 }
             } else if indents == new_indents + 1 {
                 // single unindent
-                self.push_eol(Token::Punct(Punctuation::RBrace));
+                self.push_eol(Token!['}']);
             } else if indents > new_indents {
                 // multiple unindent
                 for _ in new_indents..indents {
-                    self.push_eol(Token::Punct(Punctuation::RBrace));
+                    self.push_eol(Token!['}']);
                 }
             } else {
                 // same indent as before
-                self.push_semicolon();
+                self.push_eol(Token![;]);
             }
         }
 
         // handle non-whitespace
-        match read {
-            Token::Punct(Punctuation::LBrace) => {
+        match read.token {
+            Token!['{'] => {
                 self.current = match self.current {
                     None => Some((1, 1)),
                     Some((x, y)) => Some((x, y + 1)),
                 };
             },
-            Token::Punct(Punctuation::RBrace) => {
+            Token!['}'] => {
                 self.current = match self.current {
                     None => {
-                        DMError::new(self.last_input_loc, "unmatched right brace")
-                            .register(self.context);
+                        DMError::new(read.start, "unmatched right brace").register(self.context);
                         None
                     },
                     Some((_, 1)) => None,
                     Some((x, y)) => Some((x, y - 1)),
                 };
             },
-            Token::Punct(Punctuation::LParen) => {
+            Token!['('] => {
                 self.parentheses += 1;
             },
-            Token::Punct(Punctuation::RParen) => {
+            Token![')'] => {
                 self.parentheses = self.parentheses.saturating_sub(1);
             },
             _ => {},
         }
 
         self.eol_location = None;
-        self.push(read);
+        self.output.push_back(read);
     }
 }
 
@@ -224,23 +200,19 @@ where
         loop {
             if let Some(token) = self.output.pop_front() {
                 return Some(token);
-            }
-
-            if let Some(tok) = self.inner_next() {
-                self.last_input_loc = tok.location;
-                self.last_input_end = tok.end;
-                self.real_next(tok.token);
-            } else if self.eof_yielded {
-                return None;
-            } else {
-                self.push_synthetic(Token::Punct(Punctuation::Semicolon));
+            } else if let Some(tok) = self.inner.next() {
+                self.real_next(tok);
+            } else if !self.eof_yielded {
+                self.push(Token![;]);
                 if let Some((_, indents)) = self.current {
                     for _ in 0..indents {
-                        self.push_synthetic(Token::Punct(Punctuation::RBrace));
+                        self.push(Token!['}']);
                     }
                 }
                 self.current = None;
                 self.eof_yielded = true;
+            } else {
+                return None;
             }
         }
     }

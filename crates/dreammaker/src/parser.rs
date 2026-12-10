@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::str::FromStr;
 
-use super::annotation::*;
-use super::ast::*;
-use super::docs::*;
-use super::lexer::{LocatedToken, Punctuation, Token};
-use super::objtree::{NodeIndex, ObjectTree, ObjectTreeBuilder};
-use super::{Context, DMError, FileId, HasLocation, Location, Severity};
+use crate::annotation::{Annotation, AnnotationTree};
+use crate::ast::*;
+use crate::docs::{DocCollection, DocComment, DocTarget};
+use crate::lexer::{LocatedToken, Punctuation, Token};
+use crate::objtree::{ObjectTree, ObjectTreeBuilder, TypeIndex};
+use crate::{Context, DMError, FileId, HasLocation, Location, Severity};
 
 // ----------------------------------------------------------------------------
 // Error handling
@@ -31,6 +31,23 @@ fn try_another<T>() -> Status<T> {
 }
 
 const SUCCESS: Status<()> = Ok(Some(()));
+
+/// One alternative in a "got X, expected one of: ..." error.
+/// We only format when the error happens since alternatives are recorded for every token.
+#[derive(PartialEq, Eq, Hash)]
+enum Expected {
+    Text(Cow<'static, str>),
+    Keyword(Ident),
+}
+
+impl std::fmt::Display for Expected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Expected::Text(text) => f.write_str(text),
+            Expected::Keyword(ident) => write!(f, "`{ident}`"),
+        }
+    }
+}
 
 macro_rules! require {
     ($self:ident.$($rest:tt)*) => {{
@@ -88,33 +105,19 @@ macro_rules! take_match {
 // ----------------------------------------------------------------------------
 // Convenience functions
 
-/// Parse a token stream, in the form emitted by the indent processor, into
-/// an object tree.
-///
-/// Compilation failures will return a best-effort parse, and diagnostics will
-/// be registered with the provided `Context`.
-pub fn parse<I>(context: &Context, iter: I) -> ObjectTree
-where
-    I: IntoIterator<Item = LocatedToken>,
-{
-    Parser::new(context, iter).parse_object_tree()
-}
-
-/// Parse a token stream into an expression.
-///
-/// Fatal errors will be directly returned and miscellaneous diagnostics will
-/// be registered with the provided `Context`.
-pub fn parse_expression<I>(
-    context: &Context,
-    location: Location,
-    iter: I,
-) -> Result<Expression, DMError>
-where
-    I: IntoIterator<Item = LocatedToken>,
-{
-    let mut parser = Parser::new(context, iter);
-    parser.location = location;
-    Ok(require!(parser.expression()))
+impl Context {
+    /// Parse a token stream into an expression.
+    ///
+    /// Fatal errors will be directly returned and miscellaneous diagnostics will
+    /// be registered with this context.
+    pub fn parse_expression<I>(&self, location: Location, iter: I) -> Result<Expression, DMError>
+    where
+        I: IntoIterator<Item = LocatedToken>,
+    {
+        let mut parser = Parser::new_direct(self, iter);
+        parser.location = location;
+        Ok(require!(parser.expression()))
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -295,27 +298,27 @@ enum TTKind {
 impl TTKind {
     fn from_token(token: &Token) -> Option<TTKind> {
         match *token {
-            Token::Punct(Punctuation::LParen) => Some(TTKind::Paren),
-            Token::Punct(Punctuation::LBrace) => Some(TTKind::Brace),
-            Token::Punct(Punctuation::LBracket) => Some(TTKind::Bracket),
+            Token!['('] => Some(TTKind::Paren),
+            Token!['{'] => Some(TTKind::Brace),
+            Token!['['] => Some(TTKind::Bracket),
             _ => None,
         }
     }
 
     fn end(self) -> &'static str {
         match self {
-            TTKind::Paren => "')'",
-            TTKind::Brace => "'}'",
-            TTKind::Bracket => "']'",
+            TTKind::Paren => "`)`",
+            TTKind::Brace => "`}`",
+            TTKind::Bracket => "`]`",
         }
     }
 
     fn is_end(self, token: &Token) -> bool {
         matches!(
             (self, token),
-            (TTKind::Paren, &Token::Punct(Punctuation::RParen))
-                | (TTKind::Brace, &Token::Punct(Punctuation::RBrace))
-                | (TTKind::Bracket, &Token::Punct(Punctuation::RBracket))
+            (TTKind::Paren, &Token![')'])
+                | (TTKind::Brace, &Token!['}'])
+                | (TTKind::Bracket, &Token![']'])
         )
     }
 }
@@ -323,21 +326,12 @@ impl TTKind {
 // ----------------------------------------------------------------------------
 // The parser
 
-#[derive(Debug)]
-enum LoopContext {
-    None,
-    ForInfinite,
-    ForLoop,
-    ForList,
-    ForRange,
-    While,
-    DoWhile,
-}
-
 /// A single-lookahead, recursive-descent DM parser.
 ///
-/// Results are accumulated into an inner `ObjectTree`. To parse an entire
-/// environment, use the `parse` or `parse_environment` functions.
+/// Results are accumulated into an inner [ObjectTree].
+/// To parse an entire environment, use [Context::parse_environment].
+///
+/// To parse an expression, use [Context::parse_expression].
 pub struct Parser<'ctx, 'an, 'inp> {
     context: &'ctx Context,
     annotations: Option<&'an mut AnnotationTree>,
@@ -347,17 +341,14 @@ pub struct Parser<'ctx, 'an, 'inp> {
     input: Box<dyn Iterator<Item = LocatedToken> + 'inp>,
     eof: bool,
     possible_indentation_error: bool,
-    next: Option<Token>,
+    /// Lookahead buffer. Usually one token, sometimes two in error handling.
+    next: VecDeque<LocatedToken>,
     location: Location,
-    /// Exclusive end of `next`, and whether it covers any source text.
-    next_end: Location,
-    next_has_width: bool,
-    /// Exclusive end of the last token taken.
-    taken_end: Location,
-    /// Exclusive end of the last token taken that covers source text.
-    /// Tokens inserted by the indent processor do not move it.
+    /// Exclusive end of the last token taken that covers source text. Tokens
+    /// inserted by the indent processor do not move it. Used for the exact
+    /// source ranges of `VariableValue` and `ProcDefinition`.
     prev_end: Location,
-    expected: Vec<Cow<'static, str>>,
+    expected: Vec<Expected>,
     skipping_location: Option<Location>,
 
     doc_comments_pending: VecDeque<(Location, DocComment)>,
@@ -379,6 +370,21 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
     pub fn new<I: IntoIterator<Item = LocatedToken> + 'inp>(
         context: &'ctx Context,
         input: I,
+    ) -> Self
+    where
+        'ctx: 'inp,
+    {
+        Self::new_direct(
+            context,
+            crate::indents::IndentProcessor::new(context, input),
+        )
+    }
+
+    /// Construct a new parser directly from the given input stream, without
+    /// processing indentation.
+    fn new_direct<I: IntoIterator<Item = LocatedToken> + 'inp>(
+        context: &'ctx Context,
+        input: I,
     ) -> Self {
         Parser {
             context,
@@ -389,12 +395,9 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             input: Box::new(input.into_iter()),
             eof: false,
             possible_indentation_error: false,
-            next: None,
-            location: Default::default(),
-            next_end: Default::default(),
-            next_has_width: false,
-            taken_end: Default::default(),
-            prev_end: Default::default(),
+            next: Default::default(),
+            location: Location::UNKNOWN,
+            prev_end: Location::UNKNOWN,
             expected: Vec::new(),
             skipping_location: None,
 
@@ -452,7 +455,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         let root = self.root();
         if let Err(mut e) = self.require(root) {
             let loc = e.location();
-            e = e.set_severity(Severity::Error);
+            e = e.with_severity(Severity::Error);
             e.add_note(loc, "fatal error: the parser cannot continue");
             e.add_note(loc, "constant evaluation will be skipped");
             self.fatal_errored = true;
@@ -478,8 +481,15 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
     // Basic setup
 
     // Call this to get a DMError in the event of an entry point returning None
-    fn describe_parse_error(&mut self) -> DMError {
-        let expected = self.expected.join(", ");
+    fn parse_error(&mut self) -> DMError {
+        let expected = self
+            .expected
+            .iter()
+            .collect::<indexmap::IndexSet<_>>() // Deduplicate
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
         if self.eof {
             let mut error = self.error(format!("got EOF, expected one of: {expected}"));
             if let Some(loc) = self.skipping_location {
@@ -488,14 +498,12 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             error
         } else {
             let got = self.peek();
-            let message = format!("got '{got:#}', expected one of: {expected}");
+            let message = format!("got `{got:#}`, expected one of: {expected}");
             let mut error = self.error(message);
             if self.possible_indentation_error {
-                let mut loc = error.location();
-                loc.line += 1;
-                loc.column = 1;
+                let next = self.peek_n(1);
                 error.add_note(
-                    loc,
+                    next.start,
                     "check for extra indentation at the start of the next line",
                 );
                 self.possible_indentation_error = false;
@@ -504,14 +512,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         }
     }
 
-    fn parse_error<T>(&mut self) -> Result<T, DMError> {
-        Err(self.describe_parse_error())
-    }
-
     fn require<T>(&mut self, t: Result<Option<T>, DMError>) -> Result<T, DMError> {
         match t {
             Ok(Some(v)) => Ok(v),
-            Ok(None) => self.parse_error(),
+            Ok(None) => Err(self.parse_error()),
             Err(e) => Err(e),
         }
     }
@@ -519,43 +523,48 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
     /// Push an alternative to the "got X, expected one of: ..." list.
     fn expected(&mut self, expected: impl Into<Cow<'static, str>>) {
         let expected = expected.into();
-        if !expected.is_empty() && !self.expected.contains(&expected) {
-            self.expected.push(expected);
+        if !expected.is_empty() {
+            // Deduped when the error is reported
+            self.expected.push(Expected::Text(expected));
         }
     }
 
     /// Peek next token without consuming it, and update location.
     fn peek(&mut self) -> &Token {
-        loop {
-            if let Some(ref next) = self.next {
-                break next;
-            }
+        self.peek_n(0);
+        let t = self.next.front().unwrap();
+        self.location = t.start;
+        &t.token
+    }
+
+    fn peek_n(&mut self, n: usize) -> &LocatedToken {
+        while n >= self.next.len() {
             match self.input.next() {
                 Some(LocatedToken {
-                    location,
+                    start: location,
+                    end: _,
                     token: Token::DocComment(comment),
-                    ..
                 }) => {
                     self.doc_comments_pending.push_back((location, comment));
                 },
-                Some(t) => {
-                    self.location = t.location;
-                    self.next_end = t.end;
-                    self.next_has_width = t.has_width();
-                    self.next = Some(t.token);
+                Some(token) => {
+                    self.next.push_back(token);
                 },
                 None => {
                     if !self.eof {
                         self.eof = true;
-                        self.next_end = self.location;
-                        self.next_has_width = false;
-                        self.next = Some(Token::Eof);
+                        self.next.push_back(LocatedToken {
+                            start: self.location,
+                            end: self.location,
+                            token: Token::Eof,
+                        });
                     } else {
                         panic!("internal parser error: kept parsing after EOF");
                     }
                 },
             }
         }
+        self.next.get(n).unwrap()
     }
 
     /// Consume next token unconditionally. Cannot be undone. Try `take_match!` instead.
@@ -563,11 +572,31 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         self.peek(); // Always populates self.next, so .take().unwrap() is OK
         self.doc_comments_pending.clear();
         self.expected.clear();
-        self.taken_end = self.next_end;
-        if self.next_has_width {
-            self.prev_end = self.next_end;
+        let t = self.next.pop_front().unwrap();
+        if t.has_width() {
+            self.prev_end = t.end;
         }
-        self.next.take().unwrap()
+        t.token
+    }
+
+    /// Like `take()`, but keeps the token's source span. The start is the
+    /// parser's location for the token, as `LocatedToken::new(self.location(), …)`
+    /// would give.
+    fn take_located(&mut self) -> LocatedToken {
+        self.peek();
+        let end = self.next.front().unwrap().end;
+        let token = self.take();
+        LocatedToken::with_end(self.location, end, token)
+    }
+
+    /// The exclusive end of the source text consumed since `start`: the end of
+    /// the last source token taken, or `start` itself if nothing was taken.
+    fn end_since(&self, start: Location) -> Location {
+        if self.prev_end.file == start.file && self.prev_end > start {
+            self.prev_end
+        } else {
+            start
+        }
     }
 
     fn next_comment_of_target(&mut self, target: DocTarget) -> Status<DocComment> {
@@ -582,14 +611,14 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                     return Ok(None);
                 }
             }
-            if self.next.is_some() {
+            if !self.next.is_empty() {
                 return Ok(None);
             }
             match self.input.next() {
                 Some(LocatedToken {
-                    location,
+                    start: location,
+                    end: _,
                     token: Token::DocComment(comment),
-                    ..
                 }) => {
                     if comment.target == target {
                         self.location = location;
@@ -601,10 +630,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                     }
                 },
                 Some(other) => {
-                    self.location = other.location;
-                    self.next_end = other.end;
-                    self.next_has_width = other.has_width();
-                    self.next = Some(other.token);
+                    self.next.push_back(other);
                     return Ok(None);
                 },
                 None => return Ok(None),
@@ -617,17 +643,8 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         self.location
     }
 
-    /// The exclusive end of the source text consumed since `start`: the end
-    /// of the last token taken, or `start` itself if nothing was taken.
-    fn end_since(&self, start: Location) -> Location {
-        if self.prev_end.file == start.file && self.prev_end > start {
-            self.prev_end
-        } else {
-            start
-        }
-    }
-
-    /// Annotate the source text consumed since `start`.
+    /// Annotate exactly the source text consumed since `start`: no trailing
+    /// whitespace, comments or newline.
     #[inline]
     fn annotate<F: FnOnce() -> Annotation>(&mut self, start: Location, f: F) {
         self.peek();
@@ -651,9 +668,9 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         }
     }
 
-    fn exact(&mut self, tok: Token) -> Status<()> {
-        self.expected(tok.single_quoted());
-        if self.peek() == &tok {
+    fn exact(&mut self, tok: impl AsRef<Token>) -> Status<()> {
+        self.expected(tok.as_ref().single_quoted());
+        if self.peek() == tok.as_ref() {
             self.take();
             SUCCESS
         } else {
@@ -670,18 +687,33 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
     fn ident_in_seq(&mut self, idx: usize) -> Status<Ident> {
         let start = self.updated_location();
+        self.expected("identifier");
         take_match!(self {
             Token::Ident(i, _) => {
-                self.annotate(start, || Annotation::InSequence { index: idx });
+                self.annotate(start, || Annotation::InSequence(idx));
+                success(i)
+            },
+            Token::Int(i) => {
+                // Handles `var/const/OPEN = 1` in some old codebases.
+                DMError::new(start, format!("got `{i}`, expected identifier")).register(self.context);
+                let i = Ident::from_nonstatic(&i.to_string());
+                self.annotate(start, || Annotation::InSequence(idx));
+                success(i)
+            },
+            Token![..] => {
+                // Handles unscoped `..()` in some old codebases.
+                DMError::new(start, "got `..`, expected identifier").register(self.context);
+                let i = ident!("..");
+                self.annotate(start, || Annotation::InSequence(idx));
                 success(i)
             },
         } else try_another())
     }
 
-    fn exact_ident(&mut self, ident: &'static str) -> Status<()> {
-        self.expected(format!("'{ident}'"));
+    fn exact_ident(&mut self, ident: Ident) -> Status<()> {
+        self.expected.push(Expected::Keyword(ident.clone()));
         take_match!(self {
-            Token::Ident(i, _) if i == ident => SUCCESS,
+            Token::Ident(i, _) if *i == ident => SUCCESS,
         } else try_another())
     }
 
@@ -689,14 +721,14 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
     // Doc comment tracking
 
     fn following_doc_comment(&mut self) -> Status<DocComment> {
-        //self.expected("'///'");
-        //self.expected("'/**'");
+        //self.expected("`///`");
+        //self.expected("`/**`");
         self.next_comment_of_target(DocTarget::FollowingItem)
     }
 
     fn enclosing_doc_comment(&mut self) -> Status<DocComment> {
-        //self.expected("'//!'");
-        //self.expected("'/*!'");
+        //self.expected("`//!`");
+        //self.expected("`/*!`");
         self.next_comment_of_target(DocTarget::EnclosingItem)
     }
 
@@ -709,20 +741,20 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
     fn tree_entries(
         &mut self,
-        current: NodeIndex,
+        current: TypeIndex,
         proc_builder: Option<ProcDeclBuilder>,
         var_type: Option<VarTypeBuilder>,
         terminator: Token,
     ) -> Status<()> {
         loop {
-            self.expected("';'");
+            self.expected("`;`");
             if terminator != Token::Eof {
                 self.expected(terminator.single_quoted());
             }
 
             if current == self.tree.root_index() {
-                self.expected("'//!'");
-                self.expected("'/*!'");
+                self.expected("`//!`");
+                self.expected("`/*!`");
                 if let Some(module_comment) = self.enclosing_doc_comment()? {
                     // If we're not inside a type, this is where module `//!` comments appear.
                     self.module_docs
@@ -736,7 +768,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             take_match!(self {
                 Token::Eof => break,
                 tok if tok == &terminator => break,
-                Token::Punct(Punctuation::Semicolon) => continue,
+                Token![;] => continue,
             } else {
                 require!(self.tree_entry(current, proc_builder, var_type.clone()));
             });
@@ -764,7 +796,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             None => {
                 slash_loc.column += 1;
                 self.annotate_precise(slash_loc..slash_loc, || {
-                    Annotation::IncompleteTreePath { is_absolute: absolute, idents: parts.clone() }
+                    Annotation::IncompleteTreePath(absolute, parts.clone())
                 });
                 self.context
                     .register_error(self.error("path has no effect"));
@@ -780,27 +812,19 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 // .../operator/<non-ident> = ... / "operator/"
                 // but .../operator/ident = ... / "operator" / "ident"
                 let last: &mut Ident = parts.last_mut().unwrap();
-                if last == "operator" {
-                    let mut owned = std::mem::take(last).into_owned();
-                    owned.push('/');
-                    *last = owned.into();
+                if *last == ident!("operator") {
+                    *last = ident!("operator/");
                 }
 
                 slash_loc.column += 1;
                 self.annotate_precise(slash_loc..slash_loc, || {
-                    Annotation::IncompleteTreePath {
-                        is_absolute: absolute || always_absolute,
-                        idents: parts.clone(),
-                    }
+                    Annotation::IncompleteTreePath(absolute || always_absolute, parts.clone())
                 });
             }
         }
 
         self.annotate(start, || {
-            Annotation::TreePath {
-                is_absolute: absolute || always_absolute,
-                idents: parts.clone(),
-            }
+            Annotation::TreePath(absolute || always_absolute, parts.clone())
         });
         success((absolute, parts))
     }
@@ -809,14 +833,14 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
     ///
     /// Return: `(absolute, spurious_lead)`
     fn possible_leading_slash(&mut self) -> Result<(bool, bool), DMError> {
-        self.expected("'/'");
+        self.expected("`/`");
         take_match!(self {
-            Token::Punct(Punctuation::Slash) => Ok((true, false)),
-            Token::Punct(p @ Punctuation::Dot) |
-            Token::Punct(p @ Punctuation::CloseColon) |
-            Token::Punct(p @ Punctuation::Colon) => {
-                self.error(format!("path started by '{p}', should be unprefixed"))
-                    .set_severity(Severity::Warning)
+            Token![/] => Ok((true, false)),
+            t @ Token![.] |
+            t @ Token![CloseColon] |
+            t @ Token![:] => {
+                self.error(format!("path started by {}, should be unprefixed", t.single_quoted()))
+                    .with_severity(Severity::Warning)
                     .register(self.context);
                 Ok((false, true))
             },
@@ -825,23 +849,74 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
     /// Look for a `/`, and complain but continue if we see a `.` or `:`.
     fn slash(&mut self) -> Status<()> {
-        self.expected("'/'");
+        self.expected("`/`");
         take_match!(self {
-            Token::Punct(Punctuation::Slash) => SUCCESS,
-            Token::Punct(p @ Punctuation::Dot) |
-            Token::Punct(p @ Punctuation::CloseColon) |
-            Token::Punct(p @ Punctuation::Colon) => {
-                self.error(format!("path separated by '{p}', should be '/'"))
-                    .set_severity(Severity::Warning)
+            Token![/] => SUCCESS,
+            t @ Token![.] |
+            t @ Token![CloseColon] |
+            t @ Token![:] => {
+                self.error(format!("path separated by {}, should be `/`", t.single_quoted()))
+                    .with_severity(Severity::Warning)
                     .register(self.context);
                 SUCCESS
             },
         } else try_another())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn traverse_tree(
+        &mut self,
+        current: &mut TypeIndex,
+        proc_builder: &mut Option<ProcDeclBuilder>,
+        var_type: &mut Option<VarTypeBuilder>,
+        path_len: usize,
+        absolute: bool,
+        relative_type_location: &mut Option<Location>,
+        each: &Ident,
+    ) {
+        if *each == ident!("var") {
+            *var_type = Some(VarTypeBuilder::default());
+        } else if let Some(var_type) = var_type.as_mut() {
+            if let Some(flag) = VarTypeFlags::from_ident(each) {
+                var_type.flags |= flag;
+            } else {
+                var_type.type_path.push(each.to_owned());
+            }
+        } else if let Some(kind) = ProcDeclKind::from_name(each) {
+            *proc_builder = Some(ProcDeclBuilder::new(kind, None));
+        } else if let Some(builder) = proc_builder.as_mut() {
+            let flags = ProcFlags::from_ident(each);
+            if let Some(found) = flags {
+                builder.flags |= found
+            } else {
+                self.error("cannot have sub-blocks of `proc/` block")
+                    .register(self.context);
+            }
+        } else {
+            let len = self
+                .tree
+                .get_path(*current)
+                .chars()
+                .filter(|&c| c == '/')
+                .count()
+                + path_len;
+            *current = self.tree.subtype_or_add(self.location, *current, each, len);
+
+            if !absolute
+                && self
+                    .context
+                    .config()
+                    .code_standards
+                    .disallow_relative_type_definitions
+            {
+                *relative_type_location = Some(self.location);
+            }
+        }
+    }
+
     fn tree_entry(
         &mut self,
-        mut current: NodeIndex,
+        mut current: TypeIndex,
         mut proc_builder: Option<ProcDeclBuilder>,
         mut var_type: Option<VarTypeBuilder>,
     ) -> Status<()> {
@@ -851,9 +926,6 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         // tree_entry :: path '(' argument_list ')' ';'
         // tree_entry :: path '(' argument_list ')' code_block
 
-        use super::lexer::Punctuation::*;
-        use super::lexer::Token::*;
-
         let entry_start = self.updated_location();
 
         let mut docs = DocCollection::default();
@@ -861,8 +933,24 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             docs.push(doc_comment);
         }
 
+        // Handle spurious `{;}` at the tree level in case of misindented block comments.
+        let mut garbage: bool = false;
+        while *self.peek() == Token!['{'] {
+            if !garbage {
+                self.expected("`/`");
+                self.expected("identifier");
+                self.parse_error().register(self.context);
+            }
+            garbage = true;
+            self.take();
+            while *self.peek() == Token![;] {
+                self.take();
+            }
+            require!(self.exact(Token!['}']));
+        }
+
         // read and calculate the current path
-        let (absolute, mut path) = if docs.is_empty() {
+        let (absolute, mut path) = if docs.is_empty() && !garbage {
             leading!(self.tree_path(false))
         } else {
             require!(self.tree_path(false))
@@ -876,84 +964,46 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                     self.tree.get_path(current)
                 ),
             )
-            .set_severity(Severity::Warning)
+            .with_severity(Severity::Warning)
             .register(self.context);
             current = self.tree.root_index();
         }
 
         let path_len = path.len();
-        let (last_part, traverse) = match path.split_last_mut() {
-            Some(x) => x,
-            None => {
-                self.error("tree entry appears to have no name")
-                    .register(self.context);
-                return SUCCESS;
-            },
+        let Some((last_part, traverse)) = path.split_last_mut() else {
+            self.error("tree entry appears to have no name")
+                .register(self.context);
+            return SUCCESS;
         };
 
         let mut relative_type_location = None;
-        macro_rules! traverse_tree {
-            ($what:expr) => {
-                let each = $what;
-                if each == "var" {
-                    var_type = Some(VarTypeBuilder::default());
-                } else if let Some(var_type) = var_type.as_mut() {
-                    if let Some(flag) = VarTypeFlags::from_name(each) {
-                        var_type.flags |= flag;
-                    } else {
-                        var_type.type_path.push(each.to_owned());
-                    }
-                } else if let Some(kind) = ProcDeclKind::from_name(each) {
-                    proc_builder = Some(ProcDeclBuilder::new(kind, None));
-                } else if let Some(builder) = proc_builder.as_mut() {
-                    let flags = ProcFlags::from_name(each);
-                    if let Some(found) = flags {
-                        builder.flags |= found
-                    } else {
-                        self.error("cannot have sub-blocks of `proc/` block")
-                            .register(self.context);
-                    }
-                } else {
-                    let len = self
-                        .tree
-                        .get_path(current)
-                        .chars()
-                        .filter(|&c| c == '/')
-                        .count()
-                        + path_len;
-                    current = self.tree.subtype_or_add(self.location, current, each, len);
-
-                    if !absolute
-                        && self
-                            .context
-                            .config()
-                            .code_standards
-                            .disallow_relative_type_definitions
-                    {
-                        relative_type_location = Some(self.location);
-                    }
-                }
-            };
-        }
         macro_rules! handle_relative_type_error {
             () => {
                 if let Some(loc) = relative_type_location {
                     DMError::new(loc, "relatively pathed type defined here")
-                        .set_severity(Severity::Warning)
+                        .with_severity(Severity::Warning)
                         .register(self.context);
                 }
             };
         }
 
         for each in traverse {
-            traverse_tree!(each);
+            self.traverse_tree(
+                &mut current,
+                &mut proc_builder,
+                &mut var_type,
+                path_len,
+                absolute,
+                &mut relative_type_location,
+                each,
+            );
         }
 
         // parse operator overloading definitions
-        if last_part == "operator" {
-            if let Some(operator_x) = self.try_read_operator_name()? {
-                *last_part = crate::ast::Ident::from_static(operator_x);
-            }
+        if *last_part == ident!("operator")
+            && let Some(operator_x) = self.try_read_operator_name()?
+        {
+            *last_part = operator_x;
         }
 
         let var_suffix = if var_type.is_some() {
@@ -969,14 +1019,22 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         }
 
         // read the contents for real
-        self.expected("'='");
-        self.expected("'('");
-        self.expected("'{'");
+        self.expected("`=`");
+        self.expected("`(`");
+        self.expected("`{`");
         match self.peek() {
-            Punct(LBrace) => {
+            Token!['{'] => {
                 self.take();
                 // `thing{` - block
-                traverse_tree!(last_part);
+                self.traverse_tree(
+                    &mut current,
+                    &mut proc_builder,
+                    &mut var_type,
+                    path_len,
+                    absolute,
+                    &mut relative_type_location,
+                    last_part,
+                );
                 handle_relative_type_error!();
                 let start = self.updated_location();
 
@@ -990,27 +1048,25 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                         start,
                         "docs on `var/` or `proc/` block will be applied to their type",
                     )
-                    .set_severity(Severity::Warning)
+                    .with_severity(Severity::Warning)
                     .register(self.context);
                 }
                 self.tree.extend_docs(current, docs);
 
-                require!(self.tree_entries(
-                    current,
-                    proc_builder,
-                    var_type.clone(),
-                    Token::Punct(Punctuation::RBrace)
-                ));
+                require!(self.tree_entries(current, proc_builder, var_type.clone(), Token!['}']));
 
                 let node = self.tree.get_path(current).to_owned();
                 self.annotate_to_next(start, || {
-                    Annotation::TreeBlock {
-                        idents: reconstruct_path(&node, proc_builder, var_type.as_ref(), ""),
-                    }
+                    Annotation::TreeBlock(reconstruct_path(
+                        &node,
+                        proc_builder,
+                        var_type.as_ref(),
+                        "",
+                    ))
                 });
                 SUCCESS
             },
-            Punct(Assign) => {
+            Token![=] => {
                 self.take();
                 // `something=` - var
                 handle_relative_type_error!();
@@ -1025,13 +1081,21 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 // We have to annotate prior to consuming the statement terminator, as we
                 // will otherwise consume following whitespace resulting in a bad annotation range
                 let node = self.tree.get_path(current).to_owned();
-                self.annotate_precise(value_start..value_end, || Annotation::VariableValue {
-                    idents: reconstruct_path(&node, proc_builder, var_type.as_ref(), last_part),
+                self.annotate_precise(value_start..value_end, || {
+                    Annotation::VariableValue(reconstruct_path(
+                        &node,
+                        proc_builder,
+                        var_type.as_ref(),
+                        last_part,
+                    ))
                 });
                 self.annotate(entry_start, || {
-                    Annotation::Variable {
-                        idents: reconstruct_path(&node, proc_builder, var_type.as_ref(), last_part),
-                    }
+                    Annotation::Variable(reconstruct_path(
+                        &node,
+                        proc_builder,
+                        var_type.as_ref(),
+                        last_part,
+                    ))
                 });
 
                 // Allow `//!` doc comments at the end of the line.
@@ -1059,7 +1123,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
                 SUCCESS
             },
-            Punct(LParen) => {
+            Token!['('] => {
                 // `something(` - proc
                 require!(self.proc_params_and_body(
                     current,
@@ -1086,28 +1150,26 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                     docs.push(comment);
                 }
 
-                if last_part == "var" {
+                if *last_part == ident!("var") {
                     self.error("`var;` item has no effect")
-                        .set_severity(Severity::Warning)
+                        .with_severity(Severity::Warning)
                         .register(self.context);
                 } else if let Some(mut var_type) = var_type.take() {
-                    if VarTypeFlags::from_name(last_part).is_some() {
+                    if VarTypeFlags::from_ident(last_part).is_some() {
                         self.error(format!("`var/{last_part};` item has no effect"))
-                            .set_severity(Severity::Warning)
+                            .with_severity(Severity::Warning)
                             .register(self.context);
                     } else {
                         var_type.suffix(&var_suffix);
                         var_type.input_type = input_type;
                         let node = self.tree.get_path(current).to_owned();
                         self.annotate(entry_start, || {
-                            Annotation::Variable {
-                                idents: reconstruct_path(
-                                    &node,
-                                    proc_builder,
-                                    Some(&var_type),
-                                    last_part,
-                                ),
-                            }
+                            Annotation::Variable(reconstruct_path(
+                                &node,
+                                proc_builder,
+                                Some(&var_type),
+                                last_part,
+                            ))
                         });
                         self.tree.declare_var(
                             current,
@@ -1120,7 +1182,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                     }
                 } else if ProcDeclKind::from_name(last_part).is_some() {
                     self.error("`proc;` item has no effect")
-                        .set_severity(Severity::Warning)
+                        .with_severity(Severity::Warning)
                         .register(self.context);
                 } else if proc_builder.is_some() {
                     self.error("child of `proc/` without body")
@@ -1151,86 +1213,83 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
     // ------------------------------------------------------------------------
     // Object tree - Procs
 
-    fn try_read_operator_name(&mut self) -> Result<Option<&'static str>, DMError> {
-        use super::lexer::Punctuation::*;
-        use super::lexer::Token::Punct;
-
-        if self.exact(Punct(Mod))?.is_some() {
-            Ok(Some("operator%"))
-        } else if self.exact(Punct(ModAssign))?.is_some() {
-            Ok(Some("operator%="))
-        } else if self.exact(Punct(FloatMod))?.is_some() {
-            Ok(Some("operator%%"))
-        } else if self.exact(Punct(FloatModAssign))?.is_some() {
-            Ok(Some("operator%%="))
-        } else if self.exact(Punct(BitAnd))?.is_some() {
-            Ok(Some("operator&"))
-        } else if self.exact(Punct(BitAndAssign))?.is_some() {
-            Ok(Some("operator&="))
-        } else if self.exact(Punct(Mul))?.is_some() {
-            Ok(Some("operator*"))
-        } else if self.exact(Punct(Pow))?.is_some() {
-            Ok(Some("operator**"))
-        } else if self.exact(Punct(MulAssign))?.is_some() {
-            Ok(Some("operator*="))
-        } else if self.exact(Punct(Slash))?.is_some() {
+    fn try_read_operator_name(&mut self) -> Result<Option<Ident>, DMError> {
+        if self.exact(Token![%])?.is_some() {
+            Ok(Some(ident!("operator%")))
+        } else if self.exact(Token![%=])?.is_some() {
+            Ok(Some(ident!("operator%=")))
+        } else if self.exact(Token![%%])?.is_some() {
+            Ok(Some(ident!("operator%%")))
+        } else if self.exact(Token![%%=])?.is_some() {
+            Ok(Some(ident!("operator%%=")))
+        } else if self.exact(Token![&])?.is_some() {
+            Ok(Some(ident!("operator&")))
+        } else if self.exact(Token![&=])?.is_some() {
+            Ok(Some(ident!("operator&=")))
+        } else if self.exact(Token![*])?.is_some() {
+            Ok(Some(ident!("operator*")))
+        } else if self.exact(Token![**])?.is_some() {
+            Ok(Some(ident!("operator**")))
+        } else if self.exact(Token![*=])?.is_some() {
+            Ok(Some(ident!("operator*=")))
+        } else if self.exact(Token![/])?.is_some() {
             // Here for completeness, but REALLY handled in tree_path().
-            Ok(Some("operator/"))
-        } else if self.exact(Punct(DivAssign))?.is_some() {
-            Ok(Some("operator/="))
-        } else if self.exact(Punct(Add))?.is_some() {
-            Ok(Some("operator+"))
-        } else if self.exact(Punct(PlusPlus))?.is_some() {
-            Ok(Some("operator++"))
-        } else if self.exact(Punct(AddAssign))?.is_some() {
-            Ok(Some("operator+="))
-        } else if self.exact(Punct(Sub))?.is_some() {
-            Ok(Some("operator-"))
-        } else if self.exact(Punct(MinusMinus))?.is_some() {
-            Ok(Some("operator--"))
-        } else if self.exact(Punct(SubAssign))?.is_some() {
-            Ok(Some("operator-="))
-        } else if self.exact(Punct(Less))?.is_some() {
-            Ok(Some("operator<"))
-        } else if self.exact(Punct(LShift))?.is_some() {
-            Ok(Some("operator<<"))
-        } else if self.exact(Punct(LShiftAssign))?.is_some() {
-            Ok(Some("operator<<="))
-        } else if self.exact(Punct(LessEq))?.is_some() {
-            Ok(Some("operator<="))
-        } else if self.exact(Punct(LessOrGreater))?.is_some() {
-            Ok(Some("operator<=>"))
-        } else if self.exact(Punct(Greater))?.is_some() {
-            Ok(Some("operator>"))
-        } else if self.exact(Punct(GreaterEq))?.is_some() {
-            Ok(Some("operator>="))
-        } else if self.exact(Punct(RShift))?.is_some() {
-            Ok(Some("operator>>"))
-        } else if self.exact(Punct(RShiftAssign))?.is_some() {
-            Ok(Some("operator>>="))
-        } else if self.exact(Punct(BitXor))?.is_some() {
-            Ok(Some("operator^"))
-        } else if self.exact(Punct(BitXorAssign))?.is_some() {
-            Ok(Some("operator^="))
-        } else if self.exact(Punct(BitOr))?.is_some() {
-            Ok(Some("operator|"))
-        } else if self.exact(Punct(BitOrAssign))?.is_some() {
-            Ok(Some("operator|="))
-        } else if self.exact(Punct(BitNot))?.is_some() {
-            Ok(Some("operator~"))
-        } else if self.exact(Punct(Equiv))?.is_some() {
-            Ok(Some("operator~="))
-        } else if self.exact(Punct(AssignInto))?.is_some() {
-            Ok(Some("operator:="))
-        } else if self.exact(Punct(LBracket))?.is_some() {
-            require!(self.exact(Punct(RBracket)));
-            if self.exact(Punct(Assign))?.is_some() {
-                Ok(Some("operator[]="))
+            Ok(Some(ident!("operator/")))
+        } else if self.exact(Token![/=])?.is_some() {
+            Ok(Some(ident!("operator/=")))
+        } else if self.exact(Token![+])?.is_some() {
+            Ok(Some(ident!("operator+")))
+        } else if self.exact(Token![++])?.is_some() {
+            Ok(Some(ident!("operator++")))
+        } else if self.exact(Token![+=])?.is_some() {
+            Ok(Some(ident!("operator+=")))
+        } else if self.exact(Token![-])?.is_some() {
+            Ok(Some(ident!("operator-")))
+        } else if self.exact(Token![--])?.is_some() {
+            Ok(Some(ident!("operator--")))
+        } else if self.exact(Token![-=])?.is_some() {
+            Ok(Some(ident!("operator-=")))
+        } else if self.exact(Token![<])?.is_some() {
+            Ok(Some(ident!("operator<")))
+        } else if self.exact(Token![<<])?.is_some() {
+            Ok(Some(ident!("operator<<")))
+        } else if self.exact(Token![<<=])?.is_some() {
+            Ok(Some(ident!("operator<<=")))
+        } else if self.exact(Token![<=])?.is_some() {
+            Ok(Some(ident!("operator<=")))
+        } else if self.exact(Token![<=>])?.is_some() {
+            Ok(Some(ident!("operator<=>")))
+        } else if self.exact(Token![>])?.is_some() {
+            Ok(Some(ident!("operator>")))
+        } else if self.exact(Token![>=])?.is_some() {
+            Ok(Some(ident!("operator>=")))
+        } else if self.exact(Token![>>])?.is_some() {
+            Ok(Some(ident!("operator>>")))
+        } else if self.exact(Token![>>=])?.is_some() {
+            Ok(Some(ident!("operator>>=")))
+        } else if self.exact(Token![^])?.is_some() {
+            Ok(Some(ident!("operator^")))
+        } else if self.exact(Token![^=])?.is_some() {
+            Ok(Some(ident!("operator^=")))
+        } else if self.exact(Token![|])?.is_some() {
+            Ok(Some(ident!("operator|")))
+        } else if self.exact(Token![|=])?.is_some() {
+            Ok(Some(ident!("operator|=")))
+        } else if self.exact(Token![~])?.is_some() {
+            Ok(Some(ident!("operator~")))
+        } else if self.exact(Token![~=])?.is_some() {
+            Ok(Some(ident!("operator~=")))
+        } else if self.exact(Token![:=])?.is_some() {
+            Ok(Some(ident!("operator:=")))
+        } else if self.exact(Token!['['])?.is_some() {
+            require!(self.exact(Token![']']));
+            if self.exact(Token![=])?.is_some() {
+                Ok(Some(ident!("operator[]=")))
             } else {
-                Ok(Some("operator[]"))
+                Ok(Some(ident!("operator[]")))
             }
-        } else if self.exact(Token::String("".to_string()))?.is_some() {
-            Ok(Some("operator\"\""))
+        } else if self.exact(Token::empty_string())?.is_some() {
+            Ok(Some(ident!("operator\"\"")))
         } else {
             Ok(None)
         }
@@ -1238,20 +1297,18 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
     fn proc_params_and_body(
         &mut self,
-        current: NodeIndex,
+        current: TypeIndex,
         proc_builder: Option<ProcDeclBuilder>,
         name: &Ident,
         entry_start: Location,
         absolute: bool,
         mut docs: DocCollection,
     ) -> Status<()> {
-        use super::lexer::Punctuation::*;
-        use super::lexer::Token::*;
-
-        leading!(self.exact(Punct(LParen)));
+        leading!(self.exact(Token!['(']));
 
         let location = self.location;
-        let parameters = require!(self.separated(Comma, RParen, None, Parser::proc_parameter));
+        let parameters =
+            require!(self.separated(Token![,], Token![')'], None, Parser::proc_parameter));
         let return_type = self.return_type(proc_builder)?.unwrap_or_default();
 
         // split off a subparser so we can keep parsing the objtree
@@ -1266,10 +1323,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
         if let Some(()) = self.statement_terminator()? {
             // proc has no body and just ends with `;`
-            body_tt.push(LocatedToken::new(self.location, Punct(Semicolon)));
-        } else if let Some(()) = self.exact(Punct(LBrace))? {
+            body_tt.push(LocatedToken::new(self.location, Token![;]));
+        } else if let Some(()) = self.exact(Token!['{'])? {
             // proc has a body starting with `{`
-            body_tt.push(LocatedToken::new(self.location, Punct(LBrace)));
+            body_tt.push(LocatedToken::new(self.location, Token!['{']));
 
             // enclosing doc comments `//!` can appear after the `{`
             while let Some(comment) = self.enclosing_doc_comment()? {
@@ -1277,16 +1334,16 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             }
 
             // read the rest of the line
-            while self.exact(Punct(RBrace))?.is_none() {
+            while self.exact(Token!['}'])?.is_none() {
                 require!(self.read_any_tt(&mut body_tt));
             }
-            body_tt.push(LocatedToken::new(self.location, Punct(RBrace)));
+            body_tt.push(LocatedToken::new(self.location, Token!['}']));
         } else {
             // proc has a same-line body, read until statement terminator
             while self.statement_terminator()?.is_none() {
                 require!(self.read_any_tt(&mut body_tt));
             }
-            body_tt.push(LocatedToken::new(self.location, Punct(Semicolon)));
+            body_tt.push(LocatedToken::new(self.location, Token![;]));
         }
 
         // The definition ends with the last source token consumed for it.
@@ -1294,10 +1351,11 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
         // The body is exactly its source tokens; the braces and semicolons
         // pushed above, and those the indent processor inserts, have no width.
+        // A body-less proc (`proc/x();`) has none.
         let body_range = {
             let mut real = body_tt.iter().filter(|t| t.has_width());
             real.next()
-                .map(|first| first.location..real.last().unwrap_or(first).end)
+                .map(|first| first.start..real.next_back().unwrap_or(first).end)
         };
 
         let code = if self.procs {
@@ -1306,7 +1364,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 if let Some(a) = self.annotations.as_mut() {
                     subparser.annotations = Some(*a);
                 }
-                let block = subparser.block(&LoopContext::None);
+                let block = subparser.block();
                 subparser.require(block)
             };
             if result.is_ok() {
@@ -1344,15 +1402,15 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                         reconstruct_path(self.tree.get_path(current), proc_builder, None, name);
                     dest.insert(
                         entry_start..body_start,
-                        Annotation::ProcHeader { idents: new_stack.to_vec(), arity: idx },
+                        Annotation::ProcHeader(new_stack.to_vec(), idx),
                     );
                     dest.insert(
                         body_start..self.location,
-                        Annotation::ProcBody { idents: new_stack.to_vec(), arity: idx },
+                        Annotation::ProcBody(new_stack.to_vec(), idx),
                     );
                     dest.insert(
                         entry_start..definition_end,
-                        Annotation::ProcDefinition { idents: new_stack.to_vec(), arity: idx },
+                        Annotation::ProcDefinition(new_stack.to_vec(), idx),
                     );
                 }
                 if !absolute
@@ -1363,7 +1421,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                         .disallow_relative_proc_definitions
                 {
                     DMError::new(location, "relatively pathed proc defined here")
-                        .set_severity(Severity::Warning)
+                        .with_severity(Severity::Warning)
                         .register(self.context);
                 }
             },
@@ -1374,14 +1432,13 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
     }
 
     fn proc_parameter(&mut self) -> Status<Parameter> {
-        use super::lexer::Punctuation::*;
-        use super::lexer::Token::*;
-
-        if let Some(()) = self.exact(Punct(Ellipsis))? {
+        if let Some(()) = self.exact(Token![...])? {
             return success(Parameter {
+                var_type: Default::default(),
                 name: ident!("..."),
+                default: None,
+                in_list: None,
                 location: self.location,
-                ..Default::default()
             });
         }
 
@@ -1391,21 +1448,21 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         let name = match path.pop() {
             Some(name) => name,
             None => {
-                self.describe_parse_error().register(self.context);
+                self.parse_error().register(self.context);
                 crate::ast::Ident::default()
             },
         };
-        if path.first().is_some_and(|i| i == "var") {
+        if path.first().is_some_and(|i| *i == ident!("var")) {
             path.remove(0);
-            DMError::new(leading_loc, "'var/' is unnecessary here")
-                .set_severity(Severity::Hint)
+            DMError::new(leading_loc, "`var/` is unnecessary here")
+                .with_severity(Severity::Hint)
                 .with_errortype("var_in_proc_parameter")
                 .register(self.context);
         }
         let mut var_type: VarTypeBuilder = path.into_iter().collect();
         if var_type.flags.is_static() {
-            DMError::new(leading_loc, "'static/' has no effect here")
-                .set_severity(Severity::Warning)
+            DMError::new(leading_loc, "`static/` has no effect here")
+                .with_severity(Severity::Warning)
                 .with_errortype("static_in_proc_parameter")
                 .register(self.context);
         }
@@ -1413,17 +1470,18 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         // In parameters, the expression within the annotation is ignored.
         var_type.suffix(&require!(self.var_suffix()));
         // = <expr>
-        let default = if let Some(()) = self.exact(Punct(Assign))? {
+        let default = if let Some(()) = self.exact(Token![=])? {
             Some(require!(self.expression()))
         } else {
             None
         };
         let (input_type, in_list) = require!(self.input_specifier());
+        var_type.input_type = input_type;
 
         // Allow a trailing `;` since BYOND accepts it, but this is dumb
-        if let Some(()) = self.exact(Punct(Semicolon))? {
-            DMError::new(self.updated_location(), "Extraneous ';' in proc parameter")
-                .set_severity(Severity::Warning)
+        if let Some(()) = self.exact(Token![;])? {
+            DMError::new(self.updated_location(), "extraneous `;` in proc parameter")
+                .with_severity(Severity::Warning)
                 .with_errortype("semicolon_in_proc_parameter")
                 .register(self.context);
         }
@@ -1432,7 +1490,6 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             var_type: var_type.build(),
             name,
             default,
-            input_type,
             in_list,
             location,
         })
@@ -1443,13 +1500,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
     /// Parse list size declarations.
     fn var_suffix(&mut self) -> Status<VarSuffix> {
-        use super::lexer::Punctuation::*;
-        use super::lexer::Token::Punct;
-
         let mut list = Vec::new();
-        while let Some(()) = self.exact(Punct(LBracket))? {
+        while let Some(()) = self.exact(Token!['['])? {
             list.push(self.expression()?);
-            require!(self.exact(Punct(RBracket)));
+            require!(self.exact(Token![']']));
         }
         success(VarSuffix { list })
     }
@@ -1457,20 +1511,20 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
     /// Parse an optional 'as' input_type and 'in' expression pair.
     fn input_specifier(&mut self) -> Status<(Option<InputType>, Option<Expression>)> {
         // as obj|turf
-        let input_type = if let Some(()) = self.exact_ident("as")? {
+        let input_type = if let Some(()) = self.exact_ident(ident!("as"))? {
             Some(require!(self.input_type()))
         } else {
             None
         };
         // `in view(7)` or `in list("a", "b")` or ...
         let in_list;
-        if let Some(()) = self.exact(Token::Punct(Punctuation::In))? {
+        if let Some(()) = self.exact(Token![in])? {
             in_list = Some(require!(self.expression()));
             // in case it is out of order
-            if let Some(()) = self.exact_ident("as")? {
-                self.error("'as' clause should precede 'in' clause, and is being ignored")
+            if let Some(()) = self.exact_ident(ident!("as"))? {
+                self.error("`as` clause should precede `in` clause, and is being ignored")
                     .with_errortype("in_precedes_as")
-                    .set_severity(Severity::Warning)
+                    .with_severity(Severity::Warning)
                     .register(self.context);
                 let _ = require!(self.input_type());
             }
@@ -1482,7 +1536,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
     /// Parse an optional as return type signifier (for procs)
     fn return_type(&mut self, proc_builder: Option<ProcDeclBuilder>) -> Status<ProcReturnType> {
-        if self.exact_ident("as")?.is_none() {
+        if self.exact_ident(ident!("as"))?.is_none() {
             return try_another();
         }
 
@@ -1497,20 +1551,20 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         }
 
         // Option two: a typepath.
-        require!(self.exact(Token::Punct(Punctuation::Slash)));
+        require!(self.exact(Token![/]));
         let mut path_vec = vec![require!(self.ident())];
-        while let Some(()) = self.exact(Token::Punct(Punctuation::Slash))? {
+        while let Some(()) = self.exact(Token![/])? {
             path_vec.push(require!(self.ident()));
         }
 
-        success(ProcReturnType::TypePath(path_vec))
+        success(ProcReturnType::TypePath(path_vec.into_iter().collect()))
     }
 
     /// Parse a verb input type. Used by proc params and the input() form.
     fn input_type(&mut self) -> Status<InputType> {
         // Not supporting `as((mob|obj)|turf)` constructs right now.
-        if self.exact(Token::Punct(Punctuation::LParen))?.is_some() {
-            require!(self.exact(Token::Punct(Punctuation::RParen)));
+        if self.exact(Token!['('])?.is_some() {
+            require!(self.exact(Token![')']));
             return success(InputType::empty());
         }
 
@@ -1519,17 +1573,17 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             Ok(what) => what,
             Err(()) => {
                 self.context
-                    .register_error(self.error(format!("bad input type: '{ident}'")));
+                    .register_error(self.error(format!("bad input type: `{ident}`")));
                 InputType::empty()
             },
         };
-        while let Some(()) = self.exact(Token::Punct(Punctuation::BitOr))? {
+        while let Some(()) = self.exact(Token![|])? {
             let ident = require!(self.ident());
             match InputType::from_str(&ident) {
                 Ok(what) => as_what |= what,
                 Err(()) => {
                     self.context
-                        .register_error(self.error(format!("bad input type: '{ident}'")));
+                        .register_error(self.error(format!("bad input type: `{ident}`")));
                 },
             }
         }
@@ -1537,17 +1591,17 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
     }
 
     /// Parse a block
-    fn block(&mut self, loop_ctx: &LoopContext) -> Status<Block> {
+    fn block(&mut self) -> Status<Block> {
         let mut vars = Vec::new();
-        let result = if let Some(()) = self.exact(Token::Punct(Punctuation::LBrace))? {
+        let result = if let Some(()) = self.exact(Token!['{'])? {
             let mut statements = Vec::new();
             loop {
-                if let Some(()) = self.exact(Token::Punct(Punctuation::RBrace))? {
+                if let Some(()) = self.exact(Token!['}'])? {
                     break;
-                } else if let Some(()) = self.exact(Token::Punct(Punctuation::Semicolon))? {
+                } else if let Some(()) = self.exact(Token![;])? {
                     continue;
                 } else {
-                    statements.push(require!(self.statement(loop_ctx, &mut vars)));
+                    statements.push(require!(self.statement(&mut vars)));
                 }
             }
             statements
@@ -1556,80 +1610,82 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             Vec::new()
         } else {
             // and one-line blocks: if(1) neat();
-            let statement = require!(self.statement(loop_ctx, &mut vars));
+            let statement = require!(self.statement(&mut vars));
             vec![statement]
         };
         for (loc, var_type, name) in vars {
-            self.annotate_to_next(loc, || Annotation::LocalVarScope { var: var_type, ident: name });
+            self.annotate_to_next(loc, || Annotation::LocalVarScope(var_type, name));
         }
         success(result.into_boxed_slice())
     }
 
     fn statement(
         &mut self,
-        loop_ctx: &LoopContext,
         vars: &mut Vec<(Location, VarType, Ident)>,
     ) -> Status<Spanned<Statement>> {
         let start = self.location();
         let spanned = |v| success(Spanned::new(start, v));
 
         // BLOCK STATEMENTS
-        if let Some(()) = self.exact_ident("if")? {
+        if let Some(()) = self.exact_ident(ident!("if"))? {
             // statement :: 'if' '(' expression ')' block ('else' 'if' '(' expression ')' block)* ('else' block)?
-            require!(self.exact(Token::Punct(Punctuation::LParen)));
+            require!(self.exact(Token!['(']));
             let expr = Spanned::new(self.location(), require!(self.expression()));
-            require!(self.exact(Token::Punct(Punctuation::RParen)));
-            let block = require!(self.block(loop_ctx));
+            require!(self.exact(Token![')']));
+            let block = require!(self.block());
             let mut arms = vec![(expr, block)];
 
             let mut else_arm = None;
             self.skip_phantom_semicolons()?;
-            while let Some(()) = self.exact_ident("else")? {
-                if let Some(()) = self.exact_ident("if")? {
-                    require!(self.exact(Token::Punct(Punctuation::LParen)));
+            while let Some(()) = self.exact_ident(ident!("else"))? {
+                if let Some(()) = self.exact_ident(ident!("if"))? {
+                    require!(self.exact(Token!['(']));
                     let expr = Spanned::new(self.location(), require!(self.expression()));
-                    require!(self.exact(Token::Punct(Punctuation::RParen)));
-                    let block = require!(self.block(loop_ctx));
+                    require!(self.exact(Token![')']));
+                    let block = require!(self.block());
                     arms.push((expr, block));
                 } else {
-                    else_arm = Some(require!(self.block(loop_ctx)));
+                    else_arm = Some(require!(self.block()));
                     break;
                 }
                 self.skip_phantom_semicolons()?;
             }
 
             spanned(Statement::If { arms, else_arm })
-        } else if let Some(()) = self.exact_ident("while")? {
+        } else if let Some(()) = self.exact_ident(ident!("while"))? {
             // statement :: 'while' '(' expression ')' block
-            require!(self.exact(Token::Punct(Punctuation::LParen)));
-            let condition = require!(self.expression());
-            require!(self.exact(Token::Punct(Punctuation::RParen)));
-            let block = require!(self.block(&LoopContext::While));
-            spanned(Statement::While { condition, block })
-        } else if let Some(()) = self.exact_ident("do")? {
+            require!(self.exact(Token!['(']));
+            let condition = Spanned::new(self.location, require!(self.expression()));
+            require!(self.exact(Token![')']));
+            let block = require!(self.block());
+            spanned(Statement::While {
+                condition: Box::new(condition),
+                block,
+            })
+        } else if let Some(()) = self.exact_ident(ident!("do"))? {
             // statement :: 'do' block 'while' '(' expression ')' ';'
-            let block = require!(self.block(&LoopContext::DoWhile));
+            let block = require!(self.block());
             self.skip_phantom_semicolons()?;
-            require!(self.exact_ident("while"));
-            require!(self.exact(Token::Punct(Punctuation::LParen)));
+            require!(self.exact_ident(ident!("while")));
+            require!(self.exact(Token!['(']));
             let condition = Spanned::new(self.location(), require!(self.expression()));
-            require!(self.exact(Token::Punct(Punctuation::RParen)));
+            require!(self.exact(Token![')']));
             require!(self.statement_terminator());
             spanned(Statement::DoWhile {
                 block,
                 condition: Box::new(condition),
             })
-        } else if let Some(()) = self.exact_ident("for")? {
+        } else if let Some(()) = self.exact_ident(ident!("for"))? {
             // for ()
             // for (Var [as Type] [in List]) Statement
             // for (Init, Test, Inc) Statement
             // for (Var in Low to High)
             // for (Var = Low to High)
-            require!(self.exact(Token::Punct(Punctuation::LParen)));
+            require!(self.exact(Token!['(']));
             let init = self.simple_statement(true, vars)?;
 
             // We do this here otherwise it's consumed after the comma (for key-value loops with typed keys)
-            let key_input_type = if let Some(()) = self.exact_ident("as")? {
+            let key_input_type = if let Some(()) = self.exact_ident(ident!("as"))? {
                 Some(require!(self.input_type()))
             } else {
                 None
@@ -1643,12 +1699,12 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                     Some(()) => self.simple_statement(false, vars)?,
                     None => None,
                 };
-                require!(self.exact(Token::Punct(Punctuation::RParen)));
+                require!(self.exact(Token![')']));
                 spanned(Statement::ForLoop {
                     init: init.map(Box::new),
                     test: test.map(Box::new),
                     inc: inc.map(Box::new),
-                    block: require!(self.block(&LoopContext::ForLoop)),
+                    block: require!(self.block()),
                 })
             // ... copypasted but with commas
             } else if let Some(()) = self.comma()? {
@@ -1660,63 +1716,64 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 };
                 // Increment exists
                 if inc.is_some() {
-                    require!(self.exact(Token::Punct(Punctuation::RParen)));
+                    require!(self.exact(Token![')']));
                     spanned(Statement::ForLoop {
                         init: init.map(Box::new),
                         test: test.map(Box::new),
                         inc: inc.map(Box::new),
-                        block: require!(self.block(&LoopContext::ForLoop)),
+                        block: require!(self.block()),
                     })
                 } else {
                     // for (..., ... in ...)
                     match test {
                         // This should necessarily be caught because the expression is going be
-                        //for(var/k, [v in x]) and [v in x] will be passed as BinaryOp::In
+                        //for(k, [v in x]) and [v in x] will be passed as BinaryOp::In
                         // This is a bit ugly but it workss
                         Some(Expression::BinaryOp {
                             op: BinaryOp::In,
                             lhs,
                             rhs,
                         }) => {
-                            // First thing first: for (var/k, v in x) REQUIRES the var/k.
-                            // This unboxes it and rejects other type for(x, [...]), for(0, [...])
+                            // Just... throws an error and pulls some type info if it's there
                             let (var_type, key) = match init {
-                            // this is a really terrible way to do this
                                 Some(Statement::Var(var_statement)) => match var_statement.value {
                                     None => (Some(var_statement.var_type), var_statement.name),
-                                    _ => return Err(self.error("cannot assigned a value to var/key in a for(var/key, value) statement")),
+                                    _ => return Err(self.error("cannot assign a value to key in a for(key, value) statement")),
                                 },
-                                _ => return Err(self.error("for (var/key, value) requires a 'var' keyword")),
+                                Some(Statement::Expr(expr)) => match expr.into_ident() {
+                                    Some(name) => (None, name),
+                                    _ => return Err(self.error("for-list must start with variable")),
+                                },
+                                _ => return Err(self.error("for-list must start with variable")),
                             };
-                            // Value is the lhs of for(var/k, [v in x])
+                            // Value is the lhs of for(k, [v in x])
                             // It should also pass only if it's an ident
-                            let value = match lhs.into_term() {
-                                Some(Term::Ident(value)) => value,
-                                _ => return Err(self.error(
-                                    "value must be a variable in a for (var/key, value) statement",
-                                )),
+                            let Some(value) = lhs.into_ident() else {
+                                return Err(self.error(
+                                    "value must be a variable in a for (key, value) statement",
+                                ));
                             };
                             // TODO : check if `x` is an ident/a "list()" or "alist()" statement ?
-                            require!(self.exact(Token::Punct(Punctuation::RParen)));
+                            require!(self.exact(Token![')']));
                             // Returns a for(k,v)
                             spanned(Statement::ForKeyValue(Box::new(ForKeyValueStatement {
-                                var_type: Some(var_type.expect("/")),
+                                var_type,
                                 key,
                                 key_input_type,
                                 value,
                                 in_list: Some(*rhs), // We'll assume the rhs of [v in x] is a list. Any other case, DM will catch anyway.
-                                block: require!(self.block(&LoopContext::ForLoop)),
+                                block: require!(self.block()),
                             })))
                         },
                         // We will just assume everything else for(k, [...]) is a two-pronged for loop
                         // for (init, test) {...}
                         _ => {
-                            require!(self.exact(Token::Punct(Punctuation::RParen)));
+                            require!(self.exact(Token![')']));
                             spanned(Statement::ForLoop {
                                 init: init.map(Box::new),
                                 test: test.map(Box::new),
                                 inc: inc.map(Box::new),
-                                block: require!(self.block(&LoopContext::ForLoop)),
+                                block: require!(self.block()),
                             })
                         },
                     }
@@ -1729,7 +1786,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                         None => (Some(vs.var_type), vs.name),
                         Some(value) => {
                             // for(var/a = 1 to
-                            require!(self.exact_ident("to"));
+                            require!(self.exact_ident(ident!("to")));
                             let rhs = require!(self.expression());
                             return spanned(require!(self.for_range(
                                 Some(vs.var_type),
@@ -1745,11 +1802,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                         rhs,
                     }) => {
                         // for(a = 1 to
-                        let name = match lhs.into_term() {
-                            Some(Term::Ident(name)) => name,
-                            _ => return Err(self.error("for-list must start with variable")),
+                        let Some(name) = lhs.into_ident() else {
+                            return Err(self.error("for-list must start with variable"));
                         };
-                        require!(self.exact_ident("to"));
+                        require!(self.exact_ident(ident!("to")));
                         let to_rhs = require!(self.expression());
                         return spanned(require!(self.for_range(None, name, *rhs, to_rhs)));
                     },
@@ -1758,9 +1814,8 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                         lhs,
                         rhs,
                     }) => {
-                        let name = match lhs.into_term() {
-                            Some(Term::Ident(name)) => name,
-                            _ => return Err(self.error("for-list must start with variable")),
+                        let Some(name) = lhs.into_ident() else {
+                            return Err(self.error("for-list must start with variable"));
                         };
                         match *rhs {
                             Expression::BinaryOp {
@@ -1772,34 +1827,34 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                             },
                             rhs => {
                                 // I love code duplication, don't you?
-                                require!(self.exact(Token::Punct(Punctuation::RParen)));
+                                require!(self.exact(Token![')']));
                                 return spanned(Statement::ForList(Box::new(ForListStatement {
                                     var_type: None,
                                     name,
                                     input_type: None,
                                     in_list: Some(rhs),
-                                    block: require!(self.block(&LoopContext::ForList)),
+                                    block: require!(self.block()),
                                 })));
                             },
                         }
                     },
-                    Statement::Expr(expr) => match expr.into_term() {
-                        Some(Term::Ident(name)) => (None, name),
+                    Statement::Expr(expr) => match expr.into_ident() {
+                        Some(name) => (None, name),
                         _ => return Err(self.error("for-list must start with variable")),
                     },
                     _ => return Err(self.error("for-list must start with variable")),
                 };
 
-                let input_type = if let Some(()) = self.exact_ident("as")? {
+                let input_type = if let Some(()) = self.exact_ident(ident!("as"))? {
                     // for(var/a as obj
                     Some(require!(self.input_type()))
                 } else {
                     None
                 };
 
-                let in_list = if let Some(()) = self.exact(Token::Punct(Punctuation::In))? {
+                let in_list = if let Some(()) = self.exact(Token![in])? {
                     let value = require!(self.expression());
-                    if let Some(()) = self.exact_ident("to")? {
+                    if let Some(()) = self.exact_ident(ident!("to"))? {
                         let rhs = require!(self.expression());
                         return spanned(require!(self.for_range(var_type, name, value, rhs)));
                     }
@@ -1808,110 +1863,104 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                     None
                 };
 
-                require!(self.exact(Token::Punct(Punctuation::RParen)));
+                require!(self.exact(Token![')']));
                 spanned(Statement::ForList(Box::new(ForListStatement {
                     var_type,
                     name,
                     input_type,
                     in_list,
-                    block: require!(self.block(&LoopContext::ForList)),
+                    block: require!(self.block()),
                 })))
             } else {
-                require!(self.exact(Token::Punct(Punctuation::RParen)));
+                require!(self.exact(Token![')']));
                 spanned(Statement::ForInfinite {
-                    block: require!(self.block(&LoopContext::ForInfinite)),
+                    block: require!(self.block()),
                 })
             }
-        } else if let Some(()) = self.exact_ident("spawn")? {
+        } else if let Some(()) = self.exact_ident(ident!("spawn"))? {
             let expr;
-            if let Some(()) = self.exact(Token::Punct(Punctuation::LParen))? {
+            if let Some(()) = self.exact(Token!['('])? {
                 expr = self.expression()?;
-                require!(self.exact(Token::Punct(Punctuation::RParen)));
+                require!(self.exact(Token![')']));
             } else {
                 expr = None;
             }
             spanned(Statement::Spawn {
                 delay: expr,
-                block: require!(self.block(&LoopContext::None)),
+                block: require!(self.block()),
             })
-        } else if let Some(()) = self.exact_ident("switch")? {
-            require!(self.exact(Token::Punct(Punctuation::LParen)));
+        } else if let Some(()) = self.exact_ident(ident!("switch"))? {
+            require!(self.exact(Token!['(']));
             let expr = require!(self.expression());
-            require!(self.exact(Token::Punct(Punctuation::RParen)));
-            require!(self.exact(Token::Punct(Punctuation::LBrace)));
+            require!(self.exact(Token![')']));
+            require!(self.exact(Token!['{']));
             let mut cases = Vec::new();
             let default = loop {
-                if let Some(()) = self.exact_ident("if")? {
-                    require!(self.exact(Token::Punct(Punctuation::LParen)));
-                    let what = require!(self.separated(
-                        Punctuation::Comma,
-                        Punctuation::RParen,
-                        None,
-                        Parser::case
-                    ));
+                if let Some(()) = self.exact_ident(ident!("if"))? {
+                    require!(self.exact(Token!['(']));
+                    let what = require!(self.separated(Token![,], Token![')'], None, Parser::case));
                     if what.is_empty() {
                         self.context
                             .register_error(self.error("switch case cannot be empty"));
                     }
-                    let block = require!(self.block(loop_ctx));
+                    let block = require!(self.block());
                     cases.push((Spanned::new(self.location(), what), block));
-                } else if let Some(()) = self.exact_ident("else")? {
-                    break Some(require!(self.block(loop_ctx)));
-                } else if let Some(()) = self.exact(Token::Punct(Punctuation::Semicolon))? {
+                } else if let Some(()) = self.exact_ident(ident!("else"))? {
+                    break Some(require!(self.block()));
+                } else if let Some(()) = self.exact(Token![;])? {
                     // Tolerate stray semicolons here because inert doc
                     // comments might synthesize them.
                 } else {
                     break None;
                 }
             };
-            require!(self.exact(Token::Punct(Punctuation::RBrace)));
+            require!(self.exact(Token!['}']));
             spanned(Statement::Switch {
                 input: Box::new(expr),
                 cases: cases.into_boxed_slice(),
                 default,
             })
-        } else if let Some(()) = self.exact_ident("try")? {
-            let try_block = require!(self.block(loop_ctx));
+        } else if let Some(()) = self.exact_ident(ident!("try"))? {
+            let try_block = require!(self.block());
             self.skip_phantom_semicolons()?;
-            require!(self.exact_ident("catch"));
-            let catch_params = if let Some(()) = self.exact(Token::Punct(Punctuation::LParen))? {
-                require!(
-                    self.separated(Punctuation::Comma, Punctuation::RParen, None, |this| {
-                        // TODO: improve upon this cheap approximation
-                        success(leading!(this.tree_path(true)).1.into_boxed_slice())
-                    })
-                )
+            require!(self.exact_ident(ident!("catch")));
+            let catch_params = if let Some(()) = self.exact(Token!['('])? {
+                require!(self.separated(Token![,], Token![')'], None, |this| {
+                    // TODO: improve upon this cheap approximation
+                    let (_, path) = leading!(this.tree_path(true));
+                    success(AbsolutePath::from_iter(path))
+                }))
             } else {
                 Vec::new()
             };
-            let catch_block = require!(self.block(loop_ctx));
+            let catch_block = require!(self.block());
             spanned(Statement::TryCatch {
                 try_block,
                 catch_params: catch_params.into_boxed_slice(),
                 catch_block,
             })
         // SINGLE-LINE STATEMENTS
-        } else if let Some(()) = self.exact_ident("set")? {
+        } else if let Some(()) = self.exact_ident(ident!("set"))? {
             let name = require!(self.ident());
-            let mode = if let Some(()) = self.exact(Token::Punct(Punctuation::Assign))? {
+            let mode = if let Some(()) = self.exact(Token![=])? {
                 SettingMode::Assign
-            } else if let Some(()) = self.exact(Token::Punct(Punctuation::In))? {
+            } else if let Some(()) = self.exact(Token![in])? {
                 SettingMode::In
             } else {
-                return self.parse_error();
+                return Err(self.parse_error());
             };
             let value = require!(self.expression());
             require!(self.statement_terminator());
             spanned(Statement::Setting { name, mode, value })
-        } else if let Some(()) = self.exact_ident("break")? {
+        } else if let Some(()) = self.exact_ident(ident!("break"))? {
             let label = self.ident()?;
             require!(self.statement_terminator());
             spanned(Statement::Break(label))
-        } else if let Some(()) = self.exact_ident("continue")? {
+        } else if let Some(()) = self.exact_ident(ident!("continue"))? {
             let label = self.ident()?;
             require!(self.statement_terminator());
             spanned(Statement::Continue(label))
-        } else if let Some(()) = self.exact_ident("del")? {
+        } else if let Some(()) = self.exact_ident(ident!("del"))? {
             let expr = require!(self.expression());
             require!(self.statement_terminator());
             spanned(Statement::Del(expr))
@@ -1919,16 +1968,15 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             let result = leading!(self.simple_statement(false, vars));
 
             // check for a label `ident:`
-            if let Statement::Expr(ref expr) = result {
-                if let Some(Term::Ident(name)) = expr.as_term() {
-                    if let Some(()) = self.exact(Token::Punct(Punctuation::Colon))? {
-                        // it's a label! check for a block
-                        return spanned(Statement::Label {
-                            name: name.to_owned(),
-                            block: require!(self.block(loop_ctx)),
-                        });
-                    }
-                }
+            if let Statement::Expr(ref expr) = result
+                && let Some(Term::Ident(name)) = expr.as_term()
+                && let Some(()) = self.exact(Token![:])?
+            {
+                // it's a label! check for a block
+                return spanned(Statement::Label {
+                    name: name.to_owned(),
+                    block: require!(self.block()),
+                });
             }
 
             require!(self.statement_terminator());
@@ -1937,15 +1985,15 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
     }
 
     fn statement_terminator(&mut self) -> Status<()> {
-        self.expected("';'");
+        self.expected("`;`");
         match self.peek() {
-            Token::Punct(Punctuation::Semicolon) => {
+            Token![;] => {
                 self.take();
                 SUCCESS
             },
             // Handle if(1){a=1;b=2} without a trailing semicolon
-            Token::Punct(Punctuation::RBrace) => SUCCESS,
-            Token::Punct(Punctuation::LBrace) => {
+            Token!['}'] => SUCCESS,
+            Token!['{'] => {
                 self.possible_indentation_error = true;
                 try_another()
             },
@@ -1962,7 +2010,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         //   thing1 = /obj{name="prefab"}  ;
         //   thing2 = "foo"  ;
         // So it's easiest to just ignore them when it makes sense.
-        while let Some(()) = self.exact(Token::Punct(Punctuation::Semicolon))? {}
+        while let Some(()) = self.exact(Token![;])? {}
         Ok(())
     }
 
@@ -1972,27 +2020,26 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         in_for: bool,
         vars: &mut Vec<(Location, VarType, Ident)>,
     ) -> Status<Statement> {
-        if let Some(()) = self.exact_ident("var")? {
+        if let Some(()) = self.exact_ident(ident!("var"))? {
             // statement :: 'var' type_path name ('=' value)
             let mut var_stmts = Vec::new();
             loop {
                 let type_path_start = self.location();
                 let (_, mut tree_path) = require!(self.tree_path(true));
-                let name = match tree_path.pop() {
-                    Some(name) => name,
-                    None => return Err(self.error("'var' must be followed by a name")),
+                let Some(name) = tree_path.pop() else {
+                    return Err(self.error("`var` must be followed by a name"));
                 };
 
                 let mut var_type = tree_path.into_iter().collect::<VarTypeBuilder>();
                 if var_type.flags.is_tmp() {
                     DMError::new(type_path_start, "var/tmp has no effect here")
-                        .set_severity(Severity::Warning)
+                        .with_severity(Severity::Warning)
                         .with_errortype("tmp_no_effect")
                         .register(self.context);
                 }
                 if var_type.flags.is_final() {
                     DMError::new(type_path_start, "var/final has no effect here")
-                        .set_severity(Severity::Warning)
+                        .with_severity(Severity::Warning)
                         .with_errortype("final_no_effect")
                         .register(self.context);
                 }
@@ -2002,7 +2049,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                         "var/SpacemanDMM_private has no effect here",
                     )
                     .with_errortype("private_var")
-                    .set_severity(Severity::Warning)
+                    .with_severity(Severity::Warning)
                     .register(self.context);
                 }
                 if var_type.flags.is_protected() {
@@ -2011,7 +2058,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                         "var/SpacemanDMM_protected has no effect here",
                     )
                     .with_errortype("protected_var")
-                    .set_severity(Severity::Warning)
+                    .with_severity(Severity::Warning)
                     .register(self.context);
                 }
                 let var_suffix = require!(self.var_suffix());
@@ -2021,7 +2068,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                     vars.push((self.location, var_type.clone().build(), name.clone()));
                 }
 
-                let value = if let Some(()) = self.exact(Token::Punct(Punctuation::Assign))? {
+                let value = if let Some(()) = self.exact(Token![=])? {
                     Some(require!(self.expression()))
                 } else {
                     var_suffix.into_initializer()
@@ -2032,8 +2079,8 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                     (None, None)
                 };
                 if input_types.is_some() || in_list.is_some() {
-                    self.error("'as' clause has no effect on local variables")
-                        .set_severity(Severity::Warning)
+                    self.error("`as` clause has no effect on local variables")
+                        .with_severity(Severity::Warning)
                         .with_errortype("as_local_var")
                         .register(self.context);
                 }
@@ -2043,7 +2090,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                     name,
                     value,
                 });
-                if in_for || self.exact(Token::Punct(Punctuation::Comma))?.is_none() {
+                if in_for || self.exact(Token![,])?.is_none() {
                     break;
                 }
             }
@@ -2052,23 +2099,23 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             } else {
                 success(Statement::Vars(var_stmts))
             }
-        } else if let Some(()) = self.exact_ident("return")? {
+        } else if let Some(()) = self.exact_ident(ident!("return"))? {
             // statement :: 'return' ';'
             // statement :: 'return' expression ';'
             let expression = self.expression()?;
             success(Statement::Return(expression))
-        } else if let Some(()) = self.exact_ident("CRASH")? {
+        } else if let Some(()) = self.exact_ident(ident!("CRASH"))? {
             // statement :: 'CRASH' '(' ')'
             // statement :: 'CRASH' '(' expression ')'
-            require!(self.exact(Token::Punct(Punctuation::LParen)));
+            require!(self.exact(Token!['(']));
             let expression = self.expression()?;
-            require!(self.exact(Token::Punct(Punctuation::RParen)));
+            require!(self.exact(Token![')']));
             success(Statement::Crash(expression))
-        } else if let Some(()) = self.exact_ident("throw")? {
+        } else if let Some(()) = self.exact_ident(ident!("throw"))? {
             // statement :: 'throw' expression ';'
             let expression = require!(self.expression());
             success(Statement::Throw(expression))
-        } else if let Some(()) = self.exact_ident("goto")? {
+        } else if let Some(()) = self.exact_ident(ident!("goto"))? {
             // statement :: 'goto' ident ';'
             let label_name = require!(self.ident());
             success(Statement::Goto(label_name))
@@ -2091,13 +2138,13 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         end: Expression,
     ) -> Status<Statement> {
         // step 2
-        let step = if let Some(()) = self.exact_ident("step")? {
+        let step = if let Some(()) = self.exact_ident(ident!("step"))? {
             Some(require!(self.expression()))
         } else {
             None
         };
         // )
-        require!(self.exact(Token::Punct(Punctuation::RParen)));
+        require!(self.exact(Token![')']));
         // {...}
         success(Statement::ForRange(Box::new(ForRangeStatement {
             var_type,
@@ -2105,12 +2152,12 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             start,
             end,
             step,
-            block: require!(self.block(&LoopContext::ForRange)),
+            block: require!(self.block()),
         })))
     }
 
     fn comma(&mut self) -> Status<()> {
-        if let Some(()) = self.exact(Token::Punct(Punctuation::Comma))? {
+        if let Some(()) = self.exact(Token![,])? {
             SUCCESS
         } else {
             Ok(None)
@@ -2118,7 +2165,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
     }
 
     fn semicolon(&mut self) -> Status<()> {
-        if let Some(()) = self.exact(Token::Punct(Punctuation::Semicolon))? {
+        if let Some(()) = self.exact(Token![;])? {
             SUCCESS
         } else {
             Ok(None)
@@ -2127,7 +2174,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
     fn case(&mut self) -> Status<Case> {
         let first = require!(self.expression());
-        if let Some(()) = self.exact_ident("to")? {
+        if let Some(()) = self.exact_ident(ident!("to"))? {
             success(Case::Range(first, require!(self.expression())))
         } else {
             success(Case::Exact(first))
@@ -2139,19 +2186,19 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
     fn path_separator(&mut self) -> Status<PathOp> {
         take_match!(self {
-            Token::Punct(Punctuation::Slash) => success(PathOp::Slash),
-            Token::Punct(Punctuation::Dot) => success(PathOp::Dot),
-            Token::Punct(Punctuation::CloseColon) => success(PathOp::Colon),
+            Token![/] => success(PathOp::Slash),
+            Token![.] => success(PathOp::Dot),
+            Token![CloseColon] => success(PathOp::Colon),
         } else try_another())
     }
 
     // distinct from a tree_path, path must begin with a path separator and can
     // use any path separator rather than just slash, AND can be followed by vars
     fn prefab(&mut self) -> Status<Box<Prefab>> {
-        self.prefab_ex(Vec::new())
+        self.prefab_ex(Default::default())
     }
 
-    fn prefab_ex(&mut self, mut parts: TypePath) -> Status<Box<Prefab>> {
+    fn prefab_ex(&mut self, mut parts: RelativePath) -> Status<Box<Prefab>> {
         // path :: path_sep ident (path_sep ident?)*
         // path_sep :: '/' | '.' | ':'
         let start = self.updated_location();
@@ -2164,11 +2211,11 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         };
         let mut separator_loc = self.location;
         if let Some(ident) = self.ident_in_seq(parts.len())? {
-            parts.push(TypePathSegment { op: sep, ident });
+            parts.push((sep, ident));
         } else {
             separator_loc.column += 1;
             self.annotate_precise(separator_loc..separator_loc, || {
-                Annotation::IncompleteTypePath { path: parts.clone(), op: sep }
+                Annotation::IncompleteTypePath(parts.clone(), sep)
             });
         }
 
@@ -2176,37 +2223,32 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         while let Some(sep) = self.path_separator()? {
             let mut separator_loc = self.location;
             if let Some(ident) = self.ident_in_seq(parts.len())? {
-                parts.push(TypePathSegment { op: sep, ident });
+                parts.push((sep, ident));
             } else {
                 separator_loc.column += 1;
                 self.annotate_precise(separator_loc..separator_loc, || {
-                    Annotation::IncompleteTypePath { path: parts.clone(), op: sep }
+                    Annotation::IncompleteTypePath(parts.clone(), sep)
                 });
             }
         }
 
         // avoid problems with returning an empty Vec
         if parts.is_empty() {
-            parts.push(TypePathSegment { op: PathOp::Slash, ident: ident!("__PARSE_ERROR__") });
+            parts.push((PathOp::Slash, ident!("__PARSE_ERROR__")));
         }
 
-        self.annotate(start, || Annotation::TypePath { path: parts.clone() });
+        self.annotate(start, || Annotation::TypePath(parts.clone()));
 
         // parse vars if we find them
         let mut vars = Vec::new();
-        if let Some(()) = self.exact(Token::Punct(Punctuation::LBrace))? {
-            self.separated(
-                Punctuation::Semicolon,
-                Punctuation::RBrace,
-                Some(()),
-                |this| {
-                    let key = require!(this.ident());
-                    require!(this.exact(Token::Punct(Punctuation::Assign)));
-                    let value = require!(this.expression());
-                    vars.push((key, value));
-                    SUCCESS
-                },
-            )?;
+        if let Some(()) = self.exact(Token!['{'])? {
+            self.separated(Token![;], Token!['}'], Some(()), |this| {
+                let key = require!(this.ident());
+                require!(this.exact(Token![=]));
+                let value = require!(this.expression());
+                vars.push((key, value));
+                SUCCESS
+            })?;
         }
 
         success(Box::new(Prefab {
@@ -2234,10 +2276,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             };
 
             // If we're a sub-expression within a ternary expression, don't try to read further than our parent's precedence would allow
-            if let Some(strength) = strength {
-                if info.strength > strength {
-                    break;
-                }
+            if let Some(strength) = strength
+                && info.strength > strength
+            {
+                break;
             }
 
             self.take();
@@ -2303,7 +2345,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         // Handle ternary ops... they should have their own precedence or else.
         if prev_op.strength == Strength::In {
             // "in" is optionally ternary: (x in 1 to 5)
-            if let Some(()) = self.exact_ident("to")? {
+            if let Some(()) = self.exact_ident(ident!("to"))? {
                 rhs = Expression::BinaryOp {
                     op: BinaryOp::To,
                     lhs: Box::new(rhs),
@@ -2317,17 +2359,17 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             let mut result = rhs;
             while let Some(lhs) = bits.pop() {
                 // Ensure that the next thing we see is a ':' by now.
-                self.expected("':'");
+                self.expected("`:`");
                 take_match!(self {
-                    Token::Punct(Punctuation::Colon) |
-                    Token::Punct(Punctuation::CloseColon) => {},
-                } else return self.parse_error());
+                    Token![:] |
+                    Token![CloseColon] => {},
+                } else return Err(self.parse_error()));
                 // Read the else branch.
                 let else_ = match self.expression_ex(Some(Strength::Conditional), true)? {
                     Some(else_) => else_,
                     None => {
-                        self.error("missing else arm of conditional operator should be replaced with 'null'")
-                            .set_severity(Severity::Warning)
+                        self.error("missing else arm of conditional operator should be replaced with `null`")
+                            .with_severity(Severity::Warning)
                             .register(self.context);
                         Expression::from(Term::Null)
                     },
@@ -2345,7 +2387,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         // everything in 'ops' should be the same strength
         success(if prev_op.strength.right_binding() {
             let mut result = rhs;
-            for (op, bit) in ops.into_iter().zip(bits.into_iter()).rev() {
+            for (op, bit) in ops.into_iter().zip(bits).rev() {
                 result = op.build(Box::new(bit), Box::new(result));
             }
             result
@@ -2370,13 +2412,13 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         loop {
             self.expected("operator");
             take_match!(self {
-                Token::Punct(Punctuation::Sub) => unary_ops.push(Spanned::new(self.location, Follow::Unary(UnaryOp::Neg))),
-                Token::Punct(Punctuation::Not) => unary_ops.push(Spanned::new(self.location, Follow::Unary(UnaryOp::Not))),
-                Token::Punct(Punctuation::BitNot) => unary_ops.push(Spanned::new(self.location, Follow::Unary(UnaryOp::BitNot))),
-                Token::Punct(Punctuation::PlusPlus) => unary_ops.push(Spanned::new(self.location, Follow::Unary(UnaryOp::PreIncr))),
-                Token::Punct(Punctuation::MinusMinus) => unary_ops.push(Spanned::new(self.location, Follow::Unary(UnaryOp::PreDecr))),
-                Token::Punct(Punctuation::BitAnd) => unary_ops.push(Spanned::new(self.location, Follow::Unary(UnaryOp::Reference))),
-                Token::Punct(Punctuation::Mul) => unary_ops.push(Spanned::new(self.location, Follow::Unary(UnaryOp::Dereference))),
+                Token![-] => unary_ops.push(Spanned::new(self.location, Follow::Unary(UnaryOp::Neg))),
+                Token![!] => unary_ops.push(Spanned::new(self.location, Follow::Unary(UnaryOp::Not))),
+                Token![~] => unary_ops.push(Spanned::new(self.location, Follow::Unary(UnaryOp::BitNot))),
+                Token![++] => unary_ops.push(Spanned::new(self.location, Follow::Unary(UnaryOp::PreIncr))),
+                Token![--] => unary_ops.push(Spanned::new(self.location, Follow::Unary(UnaryOp::PreDecr))),
+                Token![&] => unary_ops.push(Spanned::new(self.location, Follow::Unary(UnaryOp::Reference))),
+                Token![*] => unary_ops.push(Spanned::new(self.location, Follow::Unary(UnaryOp::Dereference))),
             } else break);
         }
 
@@ -2386,16 +2428,21 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         } else {
             require!(self.term(&mut belongs_to))
         };
+        // Preserve base for `/type::var`.
+        let mut typepath_base = match &term.elem {
+            Term::Prefab(prefab) => Some(prefab.path.clone()),
+            _ => None,
+        };
 
         // Read postfix unary ops and field-access follows
         let mut follow = Vec::new();
         loop {
             self.expected("operator");
             take_match!(self {
-                Token::Punct(Punctuation::PlusPlus) => follow.push(Spanned::new(self.location, Follow::Unary(UnaryOp::PostIncr))),
-                Token::Punct(Punctuation::MinusMinus) => follow.push(Spanned::new(self.location, Follow::Unary(UnaryOp::PostDecr))),
+                Token![++] => follow.push(Spanned::new(self.location, Follow::Unary(UnaryOp::PostIncr))),
+                Token![--] => follow.push(Spanned::new(self.location, Follow::Unary(UnaryOp::PostDecr))),
             } else {
-                match self.follow(&mut belongs_to, in_ternary)? {
+                match self.follow(&mut belongs_to, &mut typepath_base, in_ternary)? {
                     Some(f) => follow.push(f),
                     None => break,
                 }
@@ -2420,8 +2467,6 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
     }
 
     fn term(&mut self, belongs_to: &mut Vec<Ident>) -> Status<Spanned<Term>> {
-        use super::lexer::Punctuation::*;
-
         let start = self.updated_location();
         // We look for a lot of different words here, so just explain the categories.
         self.expected("literal");
@@ -2429,7 +2474,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         self.expected("proc call");
         let term = take_match!(self {
             // term :: 'new' (prefab | (ident field*))? arglist?
-            Token::Ident(i, _) if i == "new" => {
+            Token::Ident(i, _) if *i == ident!("new") => {
                 // It's not entirely clear what is supposed to be valid here.
                 // Some things definitely are:
                 //   * new()
@@ -2444,15 +2489,12 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 // The following is what seems a reasonable approximation.
 
                 // Try to read an ident or path, then read the arguments.
-                if let Some(()) = self.exact(Token::Punct(Punctuation::Dot))? {
+                if let Some(()) = self.exact(Token![.])? {
                     if let Some(ident) = self.ident()? {
                         // prefab
                         // TODO: arrange for this ident to end up in the prefab's annotation
                         Term::NewPrefab {
-                            prefab: require!(self.prefab_ex(vec![TypePathSegment {
-                            op: PathOp::Dot,
-                            ident
-                        }])),
+                            prefab: require!(self.prefab_ex(RelativePath::single(PathOp::Dot, ident))),
                             args: self.arguments(&[], &ident!("New"))?,
                         }
                     } else {
@@ -2494,32 +2536,40 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             // TODO: list arguments are actually subtly different, but
             // we're going to pretend they're not to make code simpler, and
             // anyone relying on the difference needs to fix their garbage
-            Token::Ident(i, _) if i == "list" => match self.arguments(&[], &ident!("list"))? {
+            Token::Ident(i, _) if *i == ident!("list") => match self.arguments(&[], &ident!("list"))? {
                 Some(args) => Term::List(args),
-                None => Term::Ident(i.to_owned()),
+                None => {
+                    belongs_to.push(i.clone());
+                    self.annotate(start, || Annotation::UnscopedVar(i.clone()));
+                    Term::Ident(i)
+                },
             },
 
-            Token::Ident(i, _) if i == "alist" => match self.arguments(&[], &ident!("alist"))? {
+            Token::Ident(i, _) if *i == ident!("alist") => match self.arguments(&[], &ident!("alist"))? {
                 Some(args) => Term::List(args),
-                None => Term::Ident(i.to_owned()),
+                None => {
+                    belongs_to.push(i.clone());
+                    self.annotate(start, || Annotation::UnscopedVar(i.clone()));
+                    Term::Ident(i)
+                },
             },
 
             // term :: 'call' arglist arglist
-            Token::Ident(i, _) if i == "call" => Term::DynamicCall(
+            Token::Ident(i, _) if *i == ident!("call") => Term::DynamicCall(
                 require!(self.arguments(&[], &ident!("call"))),
                 require!(self.arguments(&[], &ident!("call*"))),
             ),
 
             // term :: 'call_ext' ([library,] function) arglist
-            Token::Ident(i, _) if i == "call_ext" => {
-                require!(self.exact(Token::Punct(Punctuation::LParen)));
+            Token::Ident(i, _) if *i == ident!("call_ext") => {
+                require!(self.exact(Token!['(']));
                 let first = require!(self.expression());
-                let second = if self.exact(Token::Punct(Punctuation::Comma))?.is_some() {
+                let second = if self.exact(Token![,])?.is_some() {
                     Some(require!(self.expression()))
                 } else {
                     None
                 };
-                require!(self.exact(Token::Punct(Punctuation::RParen)));
+                require!(self.exact(Token![')']));
 
                 let args = require!(self.arguments(&[], &ident!("call_ext*")));
                 match second {
@@ -2539,7 +2589,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             },
 
             // term :: 'input' arglist input_specifier
-            Token::Ident(i, _) if i == "input" => match self.arguments(&[], &ident!("input"))? {
+            Token::Ident(i, _) if *i == ident!("input") => match self.arguments(&[], &ident!("input"))? {
                 Some(args) => {
                     let (input_type, in_list) = require!(self.input_specifier());
                     Term::Input {
@@ -2547,25 +2597,29 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                         input_type,
                         in_list: in_list.map(Box::new),
                     }
-                }
-                None => Term::Ident(i.to_owned()),
+                },
+                None => {
+                    belongs_to.push(i.clone());
+                    self.annotate(start, || Annotation::UnscopedVar(i.clone()));
+                    Term::Ident(i)
+                },
             },
 
             // term :: 'locate' arglist ('in' expression)?
-            Token::Ident(i, _) if i == "locate" => match self.arguments(&[], &ident!("locate"))? {
+            Token::Ident(i, _) if *i == ident!("locate") => match self.arguments(&[], &ident!("locate"))? {
                 Some(args) => {
                     // warn against this mistake
                     if let Some(&Expression::BinaryOp { op: BinaryOp::In, .. } ) = args.first() {
                         self.error("bad `locate(X in Y)`, should be `locate(X) in Y`")
-                            .set_severity(Severity::Warning)
+                            .with_severity(Severity::Warning)
                             .register(self.context);
                     }
 
                     // read "in" clause
-                    let in_list = if let Some(()) = self.exact(Token::Punct(Punctuation::In))? {
+                    let in_list = if let Some(()) = self.exact(Token![in])? {
                         if args.len() > 1 {
-                            DMError::new(start, "bad 'locate(x, y, z) in'")
-                                .set_severity(Severity::Warning)
+                            DMError::new(start, "bad `locate(x, y, z) in`")
+                                .with_severity(Severity::Warning)
                                 .register(self.context);
                         }
                         Some(Box::new(require!(self.expression())))
@@ -2573,39 +2627,47 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                         None
                     };
                     Term::Locate { args, in_list }
-                }
-                None => Term::Ident(i.to_owned()),
+                },
+                None => {
+                    belongs_to.push(i.clone());
+                    self.annotate(start, || Annotation::UnscopedVar(i.clone()));
+                    Term::Ident(i)
+                },
             },
 
             // term :: 'pick' pick_arglist
-            Token::Ident(i, _) if i == "pick" => match self.pick_arguments()? {
+            Token::Ident(i, _) if *i == ident!("pick") => match self.pick_arguments()? {
                 Some(args) => Term::Pick(args),
-                None => Term::Ident(i.to_owned()),
+                None => {
+                    belongs_to.push(i.clone());
+                    self.annotate(start, || Annotation::UnscopedVar(i.clone()));
+                    Term::Ident(i)
+                },
             },
 
-            Token::Ident(i, _) if i == "null" => Term::Null,
+            Token::Ident(i, _) if *i == ident!("null") => Term::Null,
 
             // term :: 'as' '(' input_type ')'
-            Token::Ident(i, _) if i == "as" => {
-                require!(self.exact(Token::Punct(Punctuation::LParen)));
+            Token::Ident(i, _) if *i == ident!("as") => {
+                require!(self.exact(Token!['(']));
                 let input_type = self.input_type()?.unwrap_or_else(InputType::empty);
-                require!(self.exact(Token::Punct(Punctuation::RParen)));
+                require!(self.exact(Token![')']));
                 Term::As(input_type)
             },
             // term :: __PROC__
-            Token::Ident(i, _) if i == "__PROC__" => {
+            Token::Ident(i, _) if *i == ident!("__PROC__") => {
                 // We cannot replace with the proc path yet, you don't need one it's fine
                 Term::__PROC__
             },
 
             // term :: __TYPE__
-            Token::Ident(i, _) if i == "__TYPE__" => {
+            Token::Ident(i, _) if *i == ident!("__TYPE__") => {
                 // We cannot replace with the typepath yet, so we'll hand back a term we can parse later
                 Term::__TYPE__
             },
 
             // term :: __IMPLIED_TYPE__
-            Token::Ident(i, _) if i == "__IMPLIED_TYPE__" => {
+            Token::Ident(i, _) if *i == ident!("__IMPLIED_TYPE__") => {
                 // We cannot replace with the typepath yet, so we'll hand back a term we can parse later
                 Term::__IMPLIED_TYPE__
             },
@@ -2615,33 +2677,30 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 let name_end = self.end_since(start);
                 match self.arguments(&[], &i)? {
                     Some(args) => {
-                        self.annotate_precise(start..name_end, || Annotation::UnscopedCall { ident: i.clone() });
+                        self.annotate_precise(start..name_end, || Annotation::UnscopedCall(i.clone()));
                         Term::Call(i, args)
                     },
                     None => {
                         belongs_to.push(i.clone());
-                        self.annotate(start, || Annotation::UnscopedVar { ident: i.clone() });
+                        self.annotate(start, || Annotation::UnscopedVar(i.clone()));
                         Term::Ident(i)
                     },
                 }
             },
 
             // term :: '..' arglist
-            Token::Punct(Punctuation::Super) => {
+            Token![..] => {
                 self.annotate(start, || Annotation::ParentCall);
                 Term::ParentCall(require!(self.arguments(&[], &ident!(".."))))
             },
 
             // term :: '.'
-            Token::Punct(Punctuation::Dot) => {
+            Token![.] => {
                 let mut dot_loc = self.location;
                 if let Some(ident) = self.ident()? {
                     // prefab
                     // TODO: arrange for this ident to end up in the prefab's annotation
-                    Term::Prefab(require!(self.prefab_ex(vec![TypePathSegment {
-                        op: PathOp::Dot,
-                        ident
-                    }])))
+                    Term::Prefab(require!(self.prefab_ex(RelativePath::single(PathOp::Dot, ident))))
                 } else if let Some(args) = self.arguments(&[], &ident!("."))? {
                     // .() call
                     Term::SelfCall(args)
@@ -2649,13 +2708,13 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                     // bare dot
                     dot_loc.column += 1;
                     self.annotate_precise(dot_loc..dot_loc, || {
-                        Annotation::IncompleteTypePath { path: Vec::new(), op: PathOp::Dot }
+                        Annotation::IncompleteTypePath(Default::default(), PathOp::Dot)
                     });
                     self.annotate(start, || Annotation::ReturnVal);
                     Term::Ident(ident!("."))
                 }
             },
-            Token::Punct(Punctuation::Scope) => {
+            Token![::] => {
                 if let Some(ident) = self.ident()? {
                     if let Some(args) = self.arguments(&[], &ident!("::"))? {
                         Term::GlobalCall(ident, args)
@@ -2664,29 +2723,29 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                     }
                 } else {
                     // Go away
-                    return self.parse_error()
+                    return Err(self.parse_error());
                 }
             },
 
             // term :: str_lit | num_lit
-            Token::String(val) => Term::String(val),
+            Token::String(val, _) => Term::String(val),
             Token::Resource(val) => {
-                self.annotate(start, || Annotation::Resource { path: val.as_str().into() });
-                Term::Resource(val)
+                self.annotate(start, || Annotation::Resource((*val).into()));
+                Term::Resource(val.into())
             },
             Token::Int(val) => Term::Int(val),
             Token::Float(val) => Term::Float(val),
 
             // term :: '(' expression ')'
-            Token::Punct(LParen) => {
-                if let Some(()) = self.exact(Token::Punct(Punctuation::RParen))? {
-                    self.error("'()' should be replaced with 'null'")
-                        .set_severity(Severity::Warning)
+            Token!['('] => {
+                if let Some(()) = self.exact(Token![')'])? {
+                    self.error("`()` should be replaced with `null`")
+                        .with_severity(Severity::Warning)
                         .register(self.context);
                     Term::Null
                 } else {
                     let expr = require!(self.expression());
-                    require!(self.exact(Token::Punct(Punctuation::RParen)));
+                    require!(self.exact(Token![')']));
                     Term::Expr(Box::new(expr))
                 }
             },
@@ -2695,23 +2754,23 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
                 let mut parts = Vec::new();
                 loop {
                     let expr = self.expression()?;
-                    self.expected("']'");
+                    self.expected("`]`");
                     take_match!(self {
                         Token::InterpStringPart(part) => {
-                            parts.push((expr, part.into()));
+                            parts.push((expr, part));
                         },
                         Token::InterpStringEnd(end) => {
-                            parts.push((expr, end.into()));
+                            parts.push((expr, end));
                             break;
                         },
-                    } else return self.parse_error());
+                    } else return Err(self.parse_error()));
                 }
-                Term::InterpString(begin.into(), parts.into())
+                Term::InterpString(begin, parts.into())
             },
         } else match self.peek() {
             // term :: prefab
-            Token::Punct(Punctuation::Slash) |
-            Token::Punct(Punctuation::CloseColon) => {
+            Token![/] |
+            Token![CloseColon] => {
                 Term::Prefab(require!(self.prefab()))
             },
             _ => return try_another(),
@@ -2725,23 +2784,29 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         // follow :: ('[' | '?[') expression ']'
         self.expected("field access");
         let kind = take_match!(self {
-            Token::Punct(Punctuation::LBracket) => ListAccessKind::Normal,
-            Token::Punct(Punctuation::SafeLBracket) => ListAccessKind::Safe,
+            Token!['['] => ListAccessKind::Normal,
+            Token![?'['] => ListAccessKind::Safe,
         } else return try_another());
 
         belongs_to.clear();
         let expr = require!(self.expression());
-        require!(self.exact(Token::Punct(Punctuation::RBracket)));
+        require!(self.exact(Token![']']));
         success(Spanned::new(
             first_location,
             Follow::Index(kind, Box::new(expr)),
         ))
     }
 
-    fn follow(&mut self, belongs_to: &mut Vec<Ident>, in_ternary: bool) -> Status<Spanned<Follow>> {
+    fn follow(
+        &mut self,
+        belongs_to: &mut Vec<Ident>,
+        typepath_base: &mut Option<RelativePath>,
+        in_ternary: bool,
+    ) -> Status<Spanned<Follow>> {
         let first_location = self.updated_location();
 
         if let Some(follow) = self.list_access(belongs_to)? {
+            *typepath_base = None;
             return success(follow);
         }
 
@@ -2749,11 +2814,11 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         self.expected("field access");
         let kind = take_match!(self {
             // TODO: only apply these rules if there is no whitespace around the punctuation
-            Token::Punct(Punctuation::Dot) => PropertyAccessKind::Dot,
-            Token::Punct(Punctuation::CloseColon) if !belongs_to.is_empty() || !in_ternary => PropertyAccessKind::Colon,
-            Token::Punct(Punctuation::SafeDot) => PropertyAccessKind::SafeDot,
-            Token::Punct(Punctuation::SafeColon) => PropertyAccessKind::SafeColon,
-            Token::Punct(Punctuation::Scope) => PropertyAccessKind::Scope,
+            Token![.] => PropertyAccessKind::Dot,
+            Token![CloseColon] if !belongs_to.is_empty() || !in_ternary => PropertyAccessKind::Colon,
+            Token![?.] => PropertyAccessKind::SafeDot,
+            Token![?:] => PropertyAccessKind::SafeColon,
+            Token![::] => PropertyAccessKind::Scope,
         } else return try_another());
 
         let mut index_op_loc = self.location;
@@ -2763,12 +2828,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             None => {
                 index_op_loc.column += kind.name().len() as u16;
                 self.annotate_precise(index_op_loc..index_op_loc, || {
-                    Annotation::ScopedMissingIdent {
-                        idents: belongs_to.clone(),
-                    }
+                    Annotation::ScopedMissingIdent(belongs_to.clone())
                 });
                 // register the parse error, but keep going
-                self.context.register_error(self.describe_parse_error());
+                self.context.register_error(self.parse_error());
                 Ident::default()
             },
         };
@@ -2776,13 +2839,11 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
         let follow = match self.arguments(belongs_to, &ident)? {
             Some(args) => {
+                *typepath_base = None;
                 if !belongs_to.is_empty() {
                     let past = std::mem::take(belongs_to);
                     self.annotate_precise(start..end, || {
-                        Annotation::ScopedCall {
-                            scope: past,
-                            ident: ident.clone(),
-                        }
+                        Annotation::ScopedCall(past, ident.clone())
                     });
                 }
                 match kind {
@@ -2793,9 +2854,16 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             None => {
                 if !belongs_to.is_empty() {
                     self.annotate_precise(start..end, || {
-                        Annotation::ScopedVar { scope: belongs_to.clone(), ident: ident.clone() }
+                        Annotation::ScopedVar(belongs_to.clone(), ident.clone())
                     });
                     belongs_to.push(ident.clone());
+                    *typepath_base = None;
+                } else if let Some(typepath) = typepath_base.take()
+                    && kind == PropertyAccessKind::Scope
+                {
+                    self.annotate_precise(start..end, || {
+                        Annotation::TypePathVar(typepath, ident.clone())
+                    });
                 }
                 match kind {
                     PropertyAccessKind::Scope => Follow::StaticField(ident),
@@ -2813,10 +2881,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         let kind = take_match!(self {
             // follow :: '.' ident
             // TODO: only apply these rules if there is no whitespace around the punctuation
-            Token::Punct(Punctuation::Dot) => PropertyAccessKind::Dot,
-            Token::Punct(Punctuation::CloseColon) if !belongs_to.is_empty() || !in_ternary => PropertyAccessKind::Colon,
-            Token::Punct(Punctuation::SafeDot) => PropertyAccessKind::SafeDot,
-            Token::Punct(Punctuation::SafeColon) => PropertyAccessKind::SafeColon,
+            Token![.] => PropertyAccessKind::Dot,
+            Token![CloseColon] if !belongs_to.is_empty() || !in_ternary => PropertyAccessKind::Colon,
+            Token![?.] => PropertyAccessKind::SafeDot,
+            Token![?:] => PropertyAccessKind::SafeColon,
         } else return try_another());
 
         let mut index_op_loc = self.location;
@@ -2826,12 +2894,10 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
             None => {
                 index_op_loc.column += kind.name().len() as u16;
                 self.annotate_precise(index_op_loc..index_op_loc, || {
-                    Annotation::ScopedMissingIdent {
-                        idents: belongs_to.clone(),
-                    }
+                    Annotation::ScopedMissingIdent(belongs_to.clone())
                 });
                 // register the parse error, but keep going
-                self.context.register_error(self.describe_parse_error());
+                self.context.register_error(self.parse_error());
                 Ident::default()
             },
         };
@@ -2839,7 +2905,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
         if !belongs_to.is_empty() {
             self.annotate_precise(start..end, || {
-                Annotation::ScopedVar { scope: belongs_to.clone(), ident: ident.clone() }
+                Annotation::ScopedVar(belongs_to.clone(), ident.clone())
             });
             belongs_to.push(ident.clone());
         }
@@ -2848,15 +2914,17 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
 
     /// a parenthesized, comma-separated list of expressions
     fn arguments(&mut self, parents: &[Ident], proc: &Ident) -> Status<Box<[Expression]>> {
-        leading!(self.exact(Token::Punct(Punctuation::LParen)));
+        leading!(self.exact(Token!['(']));
         let start = self.location;
 
         let mut arguments = Vec::new();
         // TODO: account for implicit nulls again
-        let result = self.separated(Punctuation::Comma, Punctuation::RParen, Some(()), |this| {
+        let result = self.separated(Token![,], Token![')'], Some(()), |this| {
             let arg_start = this.location;
             let result = this.expression();
-            this.annotate_to_next(arg_start, || Annotation::ProcArgument { ident: proc.clone(), index: arguments.len() });
+            this.annotate_to_next(arg_start, || {
+                Annotation::ProcArgument(proc.clone(), arguments.len())
+            });
             match result {
                 Ok(Some(expr)) => {
                     arguments.push(expr);
@@ -2868,7 +2936,7 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         });
         let end = self.location; // location of the closing parenthesis
         self.annotate_precise(start..end, || {
-            Annotation::ProcArguments { scope: parents.to_owned(), ident: proc.clone(), arity: arguments.len() }
+            Annotation::ProcArguments(parents.to_owned(), proc.clone(), arguments.len())
         });
         match result {
             Ok(Some(_)) => success(arguments.into()),
@@ -2878,48 +2946,46 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
     }
 
     fn pick_arguments(&mut self) -> Status<Box<PickArgs>> {
-        leading!(self.exact(Token::Punct(Punctuation::LParen)));
+        leading!(self.exact(Token!['(']));
         success(
-            require!(
-                self.separated(Punctuation::Comma, Punctuation::RParen, None, |this| {
-                    let expr = leading!(this.expression());
-                    if let Some(()) = this.exact(Token::Punct(Punctuation::Semicolon))? {
-                        success((Some(expr), require!(this.expression())))
-                    } else {
-                        success((None, expr))
-                    }
-                })
-            )
+            require!(self.separated(Token![,], Token![')'], None, |this| {
+                let expr = leading!(this.expression());
+                if let Some(()) = this.exact(Token![;])? {
+                    success((Some(expr), require!(this.expression())))
+                } else {
+                    success((None, expr))
+                }
+            }))
             .into(),
         )
     }
 
     fn separated<R: Clone, F: FnMut(&mut Self) -> Status<R>>(
         &mut self,
-        sep: Punctuation,
-        terminator: Punctuation,
+        sep: Token,
+        terminator: Token,
         allow_empty: Option<R>,
         mut f: F,
     ) -> Status<Vec<R>> {
         let mut comma_legal = false;
         let mut elems = Vec::new();
         loop {
-            if let Some(()) = self.exact(Token::Punct(terminator))? {
+            if let Some(()) = self.exact(&terminator)? {
                 return success(elems);
-            } else if let Some(()) = self.exact(Token::Punct(sep))? {
+            } else if let Some(()) = self.exact(&sep)? {
                 if comma_legal {
                     comma_legal = false;
                 } else if let Some(empty) = allow_empty.clone() {
                     elems.push(empty);
                 } else {
-                    return self.parse_error();
+                    return Err(self.parse_error());
                 }
             } else if !comma_legal {
                 let v = f(self);
                 elems.push(self.require(v)?);
                 comma_legal = true;
             } else {
-                return self.parse_error();
+                return Err(self.parse_error());
             }
         }
     }
@@ -2932,19 +2998,15 @@ impl<'ctx, 'an, 'inp> Parser<'ctx, 'an, 'inp> {
         if self.peek() == &Token::Eof {
             return try_another();
         }
-        let start = self.take();
-        let kind = TTKind::from_token(&start);
-        target.push(LocatedToken::with_end(self.location(), self.taken_end, start));
-        let kind = match kind {
-            Some(k) => k,
-            None => return SUCCESS,
-        };
+        let start = self.take_located();
+        let kind = TTKind::from_token(&start.token);
+        target.push(start);
+        let Some(kind) = kind else { return SUCCESS };
         let location = self.location;
         loop {
             self.expected(kind.end());
             if kind.is_end(self.peek()) {
-                let token = self.take();
-                target.push(LocatedToken::with_end(self.location(), self.taken_end, token));
+                target.push(self.take_located());
                 return SUCCESS;
             } else {
                 self.skipping_location = Some(location);
@@ -2967,14 +3029,14 @@ fn reconstruct_path(
     }
     if let Some(deets) = proc_deets {
         result.push(deets.kind.into());
-        result.extend(deets.flags.iter().map(Ident::from_static));
+        result.extend(deets.flags.iter_idents());
     }
     if let Some(var) = var_type {
-        result.extend(var.flags.iter().map(Ident::from_static));
+        result.extend(var.flags.iter_idents());
         result.extend(var.type_path.iter().cloned());
     }
     if !last.is_empty() {
         result.push(Ident::from_nonstatic(last));
-}
+    }
     result
 }
